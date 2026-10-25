@@ -63,6 +63,7 @@ backend/concat.txt
 backend/temp/
 test_chrome.js
 test_cdp.js
+upload_to_github.bat
 
 # OS & Editor files
 .DS_Store
