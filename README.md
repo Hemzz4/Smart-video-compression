@@ -30,6 +30,9 @@ An intelligent, context-aware video compression and analysis suite powered by **
 │   │   ├── services/     # FFmpeg pipeline, NVIDIA/Gemini AI integrations, JASPER engine
 │   │   └── utils/        # Logger, helper functions
 │   └── requirements.txt  # Python backend dependencies
+├── experiments/          # Research benchmarking and comparative evaluation suite
+│   ├── run_crf_experiment.py       # Fixed-CRF baseline benchmark (PSNR/SSIM evaluation)
+│   └── run_jasper_comparison.py    # Fixed-CRF vs. JASPER dual-budget comparison
 ├── frontend/
 │   ├── src/              # React frontend (Vite + Tailwind CSS)
 │   └── package.json      # Node.js frontend dependencies
@@ -38,6 +41,18 @@ An intelligent, context-aware video compression and analysis suite powered by **
 ├── run_backend.bat       # Launch backend standalone
 └── run_frontend.bat      # Launch frontend standalone
 ```
+
+---
+
+## 🧪 Research & Evaluation Experiments
+
+The repository includes research benchmark scripts under `experiments/`:
+
+- **Stage 1 CRF Baseline Benchmark (`experiments/run_crf_experiment.py`)**:
+  Performs controlled, repeatable video compression benchmarks using FFmpeg `libx264` across CRF values `[23, 29, 35, 41]`, computing exact per-frame PSNR & SSIM metrics via staged rawvideo reference decoding.
+
+- **JASPER Comparative Evaluation (`experiments/run_jasper_comparison.py`)**:
+  Performs rigorous comparative evaluation between standard Fixed-CRF baselines and JASPER's content-adaptive, dual-budget compression pipeline with packet-level accounting and reproducibility manifests.
 
 ---
 
