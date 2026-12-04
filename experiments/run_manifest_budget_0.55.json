@@ -1,0 +1,35 @@
+{
+  "timestamp_utc": "2026-11-27T13:12:20.403029+00:00",
+  "command": "experiments\\evaluate.py --videos storage\\jobs\\649fb400-c109-4528-bfb7-b4827008eb2b\\input.mp4 --budget-ratio 0.55 --token-budgets 200 800 2000 --output-csv experiments\\results_budget_0.55.csv",
+  "cwd": "C:\\Users\\R Vidhyakalarani\\Downloads\\Smart-video-compression--main-with-validation\\Smart-video-compression--main",
+  "python_version": "3.14.6",
+  "ffmpeg_version": "ffmpeg version 9.1-full_build-www.gyan.dev Copyright (c) 2000-2026 the FFmpeg developers",
+  "qa_model": "nvidia/nemotron-3.5-super-vl-120b-a12b",
+  "qa_prompt_template": "You are the JASPER Retrieval-Aware Video Intelligence Engine.\nAnswer concisely and factually using ONLY what is visible in the image frame(s) and context.\n\nUser Question: {question}\n\nRetrieved Segment: {title} ({time_badge})\nSegment Summary: {summary}\nSemantic Tier: {tier}\n{recovery_line}Provide a precise, factual answer in 1-2 sentences:",
+  "settings": {
+    "budget_ratio": 0.55,
+    "token_budgets": [
+      200,
+      800,
+      2000
+    ],
+    "quality_floor_crf": 34,
+    "lambda_tradeoff": 1.0,
+    "calibration_enabled": true,
+    "calibration_crfs": [
+      18,
+      22,
+      28,
+      34
+    ],
+    "qa_csv": "C:\\Users\\R Vidhyakalarani\\Downloads\\Smart-video-compression--main-with-validation\\Smart-video-compression--main\\experiments\\qa_ground_truth.csv",
+    "videos": [
+      "C:\\Users\\R Vidhyakalarani\\Downloads\\Smart-video-compression--main-with-validation\\Smart-video-compression--main\\storage\\jobs\\649fb400-c109-4528-bfb7-b4827008eb2b\\input.mp4"
+    ]
+  },
+  "outputs": {
+    "results_csv": "C:\\Users\\R Vidhyakalarani\\Downloads\\Smart-video-compression--main-with-validation\\Smart-video-compression--main\\experiments\\results_budget_0.55.csv",
+    "qa_answers_csv": "C:\\Users\\R Vidhyakalarani\\Downloads\\Smart-video-compression--main-with-validation\\Smart-video-compression--main\\experiments\\qa_answers_budget_0.55.csv",
+    "summary_csv": "C:\\Users\\R Vidhyakalarani\\Downloads\\Smart-video-compression--main-with-validation\\Smart-video-compression--main\\experiments\\summary_budget_0.55.csv"
+  }
+}

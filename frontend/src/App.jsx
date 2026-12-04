@@ -32,17 +32,28 @@ function AnimatedRoutes() {
   );
 }
 
+function AppContent() {
+  const location = useLocation();
+  const params = new URLSearchParams(location.search);
+  const hideNav = params.get('screenshot') === '1' || params.get('hideNav') === '1';
+  const isProcessingRoute = location.pathname.startsWith('/processing/');
+
+  return (
+    <div className={`w-full min-h-screen bg-transparent flex justify-center text-zinc-100 z-10 relative ${isProcessingRoute ? 'p-3 sm:p-4' : 'p-6'}`}>
+      <div className={`${isProcessingRoute ? 'max-w-[1600px]' : 'max-w-6xl'} w-full`}>
+        {!hideNav && <NavBar />}
+        <main className={`w-full flex justify-center ${hideNav || isProcessingRoute ? 'pt-0' : 'pt-4'}`}>
+          <AnimatedRoutes />
+        </main>
+      </div>
+    </div>
+  );
+}
+
 function App() {
   return (
     <Router>
-      <div className="w-full min-h-screen bg-transparent flex justify-center p-6 text-zinc-100 z-10 relative">
-        <div className="max-w-5xl w-full">
-          <NavBar />
-          <main className="w-full flex justify-center pt-8">
-            <AnimatedRoutes />
-          </main>
-        </div>
-      </div>
+      <AppContent />
     </Router>
   );
 }

@@ -165,11 +165,14 @@ export default function VideoChat({ jobId }) {
         content: response.response 
       }]);
     } catch (error) {
-      const detail = error.response?.data?.detail || error.message;
+      const detail = error.response?.data?.detail || error.message || 'Unknown error';
+      const needsKeyHint = error.response?.status === 401 || /api key|unauthorized/i.test(detail);
       setMessages(prev => [...prev, { 
         id: (Date.now() + 1).toString(), 
         role: 'assistant', 
-        content: `Error querying AI model: ${detail}. Please ensure your NVIDIA API key is configured.` 
+        content: needsKeyHint
+          ? `${detail}. Please ensure your NVIDIA API key is configured.`
+          : `Error querying AI model: ${detail}`
       }]);
     } finally {
       setIsLoading(false);

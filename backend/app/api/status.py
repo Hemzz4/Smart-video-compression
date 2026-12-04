@@ -29,7 +29,30 @@ async def get_status(job_id: str):
     }
     
     if job.metadata:
-        response["metadata"] = job.metadata
+        meta = dict(job.metadata)
+        cr = meta.get("compression_results")
+        if isinstance(cr, dict):
+            cr = dict(cr)
+            orig_b = cr.get("original_size_bytes")
+            comp_b = cr.get("compressed_size_bytes")
+            if cr.get("budget_bytes") is None and orig_b is not None:
+                cr["budget_bytes"] = int(orig_b)
+            if cr.get("budget_met") is None and cr.get("budget_bytes") is not None and comp_b is not None:
+                cr["budget_met"] = bool(int(comp_b) <= int(cr["budget_bytes"]))
+            if cr.get("size_reduction_pct") is None and orig_b and comp_b is not None and orig_b > 0:
+                cr["size_reduction_pct"] = round(((orig_b - comp_b) / orig_b) * 100.0, 2)
+            meta["compression_results"] = cr
+            qc = meta.get("quality_check")
+            if isinstance(qc, dict) and isinstance(qc.get("result_validation"), dict):
+                rv = dict(qc["result_validation"])
+                cm = dict(rv.get("calculated_metrics") or {})
+                if cm.get("budget_bytes") is None and cr.get("budget_bytes") is not None:
+                    cm["budget_bytes"] = cr["budget_bytes"]
+                if cm.get("budget_met") is None and cr.get("budget_met") is not None:
+                    cm["budget_met"] = cr["budget_met"]
+                rv["calculated_metrics"] = cm
+                meta["quality_check"] = {**qc, "result_validation": rv}
+        response["metadata"] = meta
         
     if job.error:
         response["error"] = job.error
@@ -273,7 +296,12 @@ async def preview_video_segment(
             "-movflags", "+faststart",
             segment_output_path
         ]
-        await asyncio.to_thread(subprocess.run, cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+        prev_proc = await asyncio.to_thread(
+            subprocess.run, cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False
+        )
+        if prev_proc.returncode != 0 or not os.path.exists(segment_output_path) or os.path.getsize(segment_output_path) == 0:
+            logger.error(f"FFmpeg preview segment extraction failed (exit {prev_proc.returncode}): {prev_proc.stderr}")
+            raise HTTPException(status_code=500, detail="Failed to cut preview segment")
 
     return FileResponse(
         segment_output_path,

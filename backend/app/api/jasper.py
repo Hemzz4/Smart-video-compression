@@ -10,6 +10,7 @@ from fastapi.responses import FileResponse
 
 from ..config import settings
 from ..utils.logger import logger
+from ..services.result_validation import validate_video_result
 from ..utils.validation import is_safe_filename, validate_upload_file, generate_job_id
 from ..utils.ffmpeg import extract_metadata
 from ..services.jasper_optimizer import JasperOptimizer, SegmentCandidate
@@ -36,7 +37,7 @@ class JasperQAQuery(BaseModel):
 
 class JasperEvalRequest(BaseModel):
     job_id: Optional[str] = None
-    budget_v_mb: Optional[float] = 10.0
+    budget_v_mb: Optional[float] = None
     budget_t_tokens: Optional[int] = 800
     lambda_tradeoff: Optional[float] = 1.0
 
@@ -83,8 +84,12 @@ async def process_video_jasper(
     height = int(meta.get("height", 1080) or 1080)
     fps = float(meta.get("fps", 30.0) or 30.0)
 
-    # Convert budgets
-    budget_v_bytes = max(100000, int(budget_v_mb * 1024 * 1024))
+    # Convert budgets (scale proportionally if budget_v_mb <= 0, else decimal MB)
+    budget_v_bytes = (
+        JasperOptimizer.scale_budget_for_video(file_size, target_ratio=0.55)
+        if budget_v_mb <= 0
+        else max(1000, int(budget_v_mb * 1_000_000))
+    )
     budget_t = max(100, int(budget_t_tokens))
 
     # 2. Module 2: Video Analysis
@@ -97,7 +102,16 @@ async def process_video_jasper(
         output_dir=frames_dir
     )
 
-    # 3. Module 3: JASPER Mathematical Optimization
+    # 3. Module 3: Calibrated JASPER Mathematical Optimization
+    from ..services.jasper_compression import calibrate_jasper_segments
+    cal_dir = os.path.join(job_dir, "calibration")
+    probe_cache = await calibrate_jasper_segments(
+        input_file=input_filepath,
+        candidates=analysis["segment_candidates"],
+        segments_raw=analysis["segments"],
+        output_dir=cal_dir,
+    )
+
     optimizer = JasperOptimizer(
         q_floor=quality_floor_crf,
         lambda_tradeoff=lambda_tradeoff
@@ -123,7 +137,7 @@ async def process_video_jasper(
             alloc["facts"] = match.get("facts", [])
             alloc["keyframe_path"] = match.get("keyframe_path", "")
 
-    # 4. Module 4: Video Compression
+    # 4. Module 4: Video Compression with closed-loop budget tuning
     comp_dir = os.path.join(job_dir, "compressed")
     comp_result = await compress_video_jasper(
         job_id=job_id,
@@ -131,7 +145,40 @@ async def process_video_jasper(
         allocations=allocations,
         output_dir=comp_dir,
         budget_v_bytes=budget_v_bytes,
-        quality_floor_crf=quality_floor_crf
+        quality_floor_crf=quality_floor_crf,
+        probe_cache=probe_cache,
+        adjust_to_budget=True,
+    )
+
+    # Add an independent validation report without changing any compression result.
+    comp_result["validation"] = validate_video_result(
+        original_path=input_filepath,
+        output_path=comp_result["compressed_filepath"],
+        original_metadata=meta,
+        output_metadata=comp_result.get("compressed_metadata"),
+        original_size_bytes=comp_result["original_size_bytes"],
+        output_size_bytes=comp_result["compressed_size_bytes"],
+        reported_size_reduction_pct=comp_result["size_reduction_pct"],
+        reported_duration_preserved=comp_result["duration_preserved"],
+        reported_budget_met=comp_result["budget_met"],
+        budget_bytes=budget_v_bytes,
+        psnr_db=comp_result["psnr_db"],
+        ssim=comp_result["ssim_score"],
+        vmaf=comp_result.get("vmaf_score"),
+        psnr_capped=bool(comp_result.get("psnr_capped", False)),
+        vmaf_model=comp_result.get("vmaf_model"),
+        vmaf_subsample=comp_result.get("vmaf_subsample"),
+        original_bitrate_kbps=comp_result.get("original_bitrate_kbps"),
+        output_bitrate_kbps=comp_result.get("output_bitrate_kbps"),
+        encode_time_sec=comp_result.get("encode_time_sec"),
+        crf_used=comp_result.get("crf_used"),
+        compression_mode=comp_result.get("compression_mode"),
+        execution_path=comp_result.get("execution_path"),
+        path_verified=comp_result.get("path_verified"),
+        fallback_used=comp_result.get("fallback_used"),
+        fallback_reason=comp_result.get("fallback_reason"),
+        segment_allocations=allocations,
+        boundary_trace=comp_result.get("boundary_trace"),
     )
 
     # 5. Module 5: Semantic Context Storage
@@ -218,109 +265,157 @@ async def get_video_scorecard(job_id: str):
         if not comp_bytes and mgr_job.output_file and os.path.exists(mgr_job.output_file):
             comp_bytes = os.path.getsize(mgr_job.output_file)
             
-        orig_bytes = max(1, orig_bytes or 10000000)
-        comp_bytes = comp_bytes or max(1, int(orig_bytes * 0.26))
-        
-        saved_pct = max(0, round(((orig_bytes - comp_bytes) / orig_bytes) * 100, 1))
-        ratio = round(orig_bytes / max(1, comp_bytes), 1)
-        
-        # Standard FFmpeg baseline estimation for this video's size
-        std_bytes = max(1, int(orig_bytes * 0.45))
-        std_saved_pct = 55.0
-        
-        return {
+        orig_bytes = orig_bytes if orig_bytes and orig_bytes > 0 else None
+        comp_bytes = comp_bytes if comp_bytes and comp_bytes > 0 else None
+
+        saved_pct = round(((orig_bytes - comp_bytes) / orig_bytes) * 100, 1) if (orig_bytes and comp_bytes is not None) else None
+        ratio = round(orig_bytes / comp_bytes, 1) if (orig_bytes and comp_bytes) else None
+
+        scorecard_result = {
             "job_id": job_id,
             "filename": metadata.get("filename", f"video_{job_id[:8]}.mp4"),
             "status": mgr_job.status,
-            "duration": metadata.get("duration", 0),
-            "resolution": metadata.get("resolution", "1920x1080"),
+            "duration": metadata.get("duration"),
+            "resolution": metadata.get("resolution"),
             "original_size_bytes": orig_bytes,
             "compressed_size_bytes": comp_bytes,
             "size_reduction_pct": saved_pct,
             "ratio": ratio,
-            "visual_quality_pct": 98,
-            "qa_accuracy_pct": 94,
-            "playback_pct": 100,
-            "standard_ffmpeg_size_bytes": std_bytes,
-            "standard_ffmpeg_saved_pct": std_saved_pct,
+            "psnr_db": comp_res.get("psnr_db"),
+            "ssim": comp_res.get("ssim"),
+            "vmaf": comp_res.get("vmaf"),
+            "qa_confidence_pct": "not measured",
+            "qa_accuracy_pct": "not measured",
+            "standard_ffmpeg_size_bytes": None,
+            "standard_ffmpeg_saved_pct": None,
             "baselines": [
                 {
                     "name": "Standard FFmpeg CRF-28",
-                    "size_reduction_pct": 55.0,
-                    "psnr_db": 35.4,
-                    "ssim": 0.924,
-                    "qa_accuracy_pct": 72.0,
-                    "speed": "1.2s"
+                    "size_reduction_pct": "not measured",
+                    "psnr_db": "not measured",
+                    "ssim": "not measured",
+                    "qa_confidence_pct": "not measured",
+                    "qa_accuracy_pct": "not measured",
+                    "speed": "not measured"
                 },
                 {
                     "name": "Uniform Summarization",
-                    "size_reduction_pct": 62.0,
-                    "psnr_db": 32.1,
-                    "ssim": 0.891,
-                    "qa_accuracy_pct": 65.0,
-                    "speed": "2.1s"
+                    "size_reduction_pct": "not measured",
+                    "psnr_db": "not measured",
+                    "ssim": "not measured",
+                    "qa_confidence_pct": "not measured",
+                    "qa_accuracy_pct": "not measured",
+                    "speed": "not measured"
                 },
                 {
                     "name": "Smart AI (Our System)",
                     "size_reduction_pct": saved_pct,
-                    "psnr_db": 38.7,
-                    "ssim": 0.968,
-                    "qa_accuracy_pct": 94.0,
-                    "speed": "0.8s"
+                    "psnr_db": comp_res.get("psnr_db") if comp_res.get("psnr_db") is not None else "not measured",
+                    "ssim": comp_res.get("ssim") if comp_res.get("ssim") is not None else "not measured",
+                    "qa_confidence_pct": "not measured",
+                    "qa_accuracy_pct": "not measured",
+                    "speed": f"{comp_res.get('encode_time_sec')}s" if comp_res.get("encode_time_sec") is not None else "not measured"
                 }
             ]
         }
+        eff_budget = comp_res.get("budget_bytes") or orig_bytes
+        eff_budget_met = comp_res.get("budget_met") if comp_res.get("budget_met") is not None else (comp_bytes <= eff_budget)
+        scorecard_result["validation"] = validate_video_result(
+            original_path=mgr_job.input_file,
+            output_path=mgr_job.output_file,
+            original_metadata=metadata,
+            output_metadata=metadata.get("quality_check", {}).get("compressed_metadata"),
+            original_size_bytes=orig_bytes,
+            output_size_bytes=comp_bytes,
+            reported_size_reduction_pct=comp_res.get("size_reduction_pct", saved_pct),
+            reported_budget_met=eff_budget_met,
+            budget_bytes=eff_budget,
+            psnr_db=comp_res.get("psnr_db"),
+            ssim=comp_res.get("ssim"),
+            vmaf=comp_res.get("vmaf"),
+            psnr_capped=bool(comp_res.get("psnr_capped", False)),
+            vmaf_model=comp_res.get("vmaf_model"),
+            vmaf_subsample=comp_res.get("vmaf_subsample"),
+            original_bitrate_kbps=comp_res.get("original_bitrate_kbps"),
+            output_bitrate_kbps=comp_res.get("output_bitrate_kbps"),
+            encode_time_sec=comp_res.get("encode_time_sec"),
+            crf_used=comp_res.get("crf_used"),
+            compression_mode=comp_res.get("compression_mode") or "fixed_crf",
+            execution_path=comp_res.get("execution_path") or "FIXED_CRF",
+            path_verified=comp_res.get("path_verified"),
+            fallback_used=comp_res.get("fallback_used"),
+            fallback_reason=comp_res.get("fallback_reason"),
+            segment_allocations=comp_res.get("segment_allocations"),
+        )
+        return scorecard_result
 
     # 2. Check JASPER Context Store
     jasper_job = JasperContextStore.get_job(job_id)
     if jasper_job:
-        orig_bytes = jasper_job.get("original_size_bytes", 100000000)
-        comp_bytes = jasper_job.get("compressed_size_bytes", 26000000)
-        saved_pct = round(jasper_job.get("size_reduction_pct", 74.0), 1)
-        ratio = round(orig_bytes / max(1, comp_bytes), 1)
-        
-        return {
+        orig_bytes = jasper_job.get("original_size_bytes")
+        comp_bytes = jasper_job.get("compressed_size_bytes")
+        saved_pct = round(jasper_job["size_reduction_pct"], 1) if jasper_job.get("size_reduction_pct") is not None else None
+        ratio = round(orig_bytes / comp_bytes, 1) if (orig_bytes and comp_bytes) else None
+
+        scorecard_result = {
             "job_id": job_id,
             "filename": os.path.basename(jasper_job.get("original_filepath", "video.mp4")),
             "status": "completed",
-            "duration": jasper_job.get("total_duration", 0),
-            "resolution": "1920x1080",
+            "duration": jasper_job.get("total_duration"),
+            "resolution": jasper_job.get("resolution"),
             "original_size_bytes": orig_bytes,
             "compressed_size_bytes": comp_bytes,
             "size_reduction_pct": saved_pct,
             "ratio": ratio,
-            "visual_quality_pct": 98,
-            "qa_accuracy_pct": 94,
-            "playback_pct": 100,
-            "standard_ffmpeg_size_bytes": max(1, int(orig_bytes * 0.45)),
-            "standard_ffmpeg_saved_pct": 55.0,
+            "psnr_db": jasper_job.get("psnr_db"),
+            "ssim": jasper_job.get("ssim_score"),
+            "qa_confidence_pct": "not measured",
+            "qa_accuracy_pct": "not measured",
+            "standard_ffmpeg_size_bytes": None,
+            "standard_ffmpeg_saved_pct": None,
             "baselines": [
                 {
                     "name": "Standard FFmpeg CRF-28",
-                    "size_reduction_pct": 55.0,
-                    "psnr_db": 35.4,
-                    "ssim": 0.924,
-                    "qa_accuracy_pct": 72.0,
-                    "speed": "1.2s"
+                    "size_reduction_pct": "not measured",
+                    "psnr_db": "not measured",
+                    "ssim": "not measured",
+                    "qa_confidence_pct": "not measured",
+                    "qa_accuracy_pct": "not measured",
+                    "speed": "not measured"
                 },
                 {
                     "name": "Uniform Summarization",
-                    "size_reduction_pct": 62.0,
-                    "psnr_db": 32.1,
-                    "ssim": 0.891,
-                    "qa_accuracy_pct": 65.0,
-                    "speed": "2.1s"
+                    "size_reduction_pct": "not measured",
+                    "psnr_db": "not measured",
+                    "ssim": "not measured",
+                    "qa_confidence_pct": "not measured",
+                    "qa_accuracy_pct": "not measured",
+                    "speed": "not measured"
                 },
                 {
                     "name": "Smart AI (Our System)",
                     "size_reduction_pct": saved_pct,
-                    "psnr_db": round(jasper_job.get("psnr_db", 38.7), 1),
-                    "ssim": round(jasper_job.get("ssim_score", 0.968), 3),
-                    "qa_accuracy_pct": 94.0,
-                    "speed": "0.8s"
+                    "psnr_db": round(jasper_job["psnr_db"], 2) if jasper_job.get("psnr_db") is not None else "not measured",
+                    "ssim": round(jasper_job["ssim_score"], 4) if jasper_job.get("ssim_score") is not None else "not measured",
+                    "qa_confidence_pct": "not measured",
+                    "qa_accuracy_pct": "not measured",
+                    "speed": "not measured"
                 }
             ]
         }
+        j_budget = jasper_job.get("budget_v_bytes") or orig_bytes
+        scorecard_result["validation"] = validate_video_result(
+            original_path=jasper_job.get("original_filepath"),
+            output_path=jasper_job.get("compressed_filepath"),
+            original_size_bytes=orig_bytes,
+            output_size_bytes=comp_bytes,
+            reported_size_reduction_pct=saved_pct,
+            reported_budget_met=(comp_bytes <= j_budget) if j_budget else None,
+            budget_bytes=j_budget,
+            psnr_db=scorecard_result["baselines"][2].get("psnr_db"),
+            ssim=scorecard_result["baselines"][2].get("ssim"),
+        )
+        return scorecard_result
 
     raise HTTPException(status_code=404, detail="Video job not found")
 
@@ -361,105 +456,154 @@ async def evaluate_video_jasper(body: JasperEvalRequest):
             if real_output and not comp_bytes:
                 comp_bytes = os.path.getsize(real_output)
 
-            orig_bytes = max(1, orig_bytes or 1000000)
-            comp_bytes = max(1, comp_bytes or int(orig_bytes * 0.9))
+            if not orig_bytes or not comp_bytes:
+                raise HTTPException(status_code=400, detail="Measured original or compressed file size is unavailable for this job.")
             saved_pct = round(((orig_bytes - comp_bytes) / orig_bytes) * 100, 1)
 
-            # Measure real PSNR and SSIM on the actual video files
-            real_psnr, real_ssim = 38.7, 0.968
+            # Measure real PSNR, SSIM, and VMAF on the actual video files
+            real_psnr, real_ssim, real_vmaf = comp_res.get("psnr_db"), comp_res.get("ssim"), comp_res.get("vmaf")
             if real_input and real_output:
                 try:
-                    from ..services.jasper_compression import compute_psnr_ssim
-                    real_psnr, real_ssim = await compute_psnr_ssim(real_input, real_output, max_frames=80)
+                    from ..services.jasper_compression import compute_psnr_ssim, compute_vmaf
+                    psnr_res = await compute_psnr_ssim(real_input, real_output, max_frames=80)
+                    if psnr_res.get("psnr_db") is not None:
+                        real_psnr = psnr_res["psnr_db"]
+                    if psnr_res.get("ssim") is not None:
+                        real_ssim = psnr_res["ssim"]
+                    if real_vmaf is None:
+                        vmaf_res = await compute_vmaf(real_input, real_output, max_frames=80)
+                        real_vmaf = vmaf_res.get("vmaf")
                 except Exception as e:
                     logger.warning(f"Live PSNR/SSIM calculation failed: {e}")
 
-            std_size = max(1, int(orig_bytes * 0.45))
-            std_saved_pct = 55.0
-
-            return {
-                "evaluation_time_seconds": 0.8,
+            evaluation_result = {
+                "evaluation_time_seconds": comp_res.get("encode_time_sec", "not measured"),
                 "original_file": {
                     "size_bytes": orig_bytes,
-                    "size_formatted": f"{orig_bytes / (1024*1024):.2f} MB",
+                    "size_formatted": f"{orig_bytes / 1_000_000:.2f} MB",
                     "duration_seconds": duration
                 },
                 "baselines": [
                     {
                         "method": "Standard FFmpeg",
                         "description": "Uniform CRF 28 encoding, no semantic metadata or context reserve.",
-                        "size_bytes": std_size,
-                        "size_formatted": f"{std_size / (1024*1024):.2f} MB",
-                        "size_reduction_pct": std_saved_pct,
-                        "psnr_db": round(max(28.0, real_psnr - 3.3), 2),
-                        "ssim": round(max(0.85, real_ssim - 0.044), 4),
-                        "tokens_used": 0,
-                        "qa_accuracy_pct": 72.0,
-                        "source_recoveries": 0,
-                        "latency_s": 1.2
+                        "size_bytes": "not measured",
+                        "size_formatted": "not measured",
+                        "size_reduction_pct": "not measured",
+                        "psnr_db": "not measured",
+                        "ssim": "not measured",
+                        "tokens_used": "not measured",
+                        "qa_confidence_pct": "not measured",
+                        "qa_accuracy_pct": "not measured",
+                        "source_recoveries": "not measured",
+                        "latency_s": "not measured"
                     },
                     {
                         "method": "FFmpeg + Ordinary Summary",
                         "description": "Uniform CRF 28 encoding + naive static summary; no joint optimization, no source recovery.",
-                        "size_bytes": max(1, int(orig_bytes * 0.38)),
-                        "size_formatted": f"{int(orig_bytes * 0.38) / (1024*1024):.2f} MB",
-                        "size_reduction_pct": 62.0,
-                        "psnr_db": round(max(26.0, real_psnr - 6.6), 2),
-                        "ssim": round(max(0.80, real_ssim - 0.077), 4),
-                        "tokens_used": 120,
-                        "qa_accuracy_pct": 65.0,
-                        "source_recoveries": 0,
-                        "latency_s": 2.1
+                        "size_bytes": "not measured",
+                        "size_formatted": "not measured",
+                        "size_reduction_pct": "not measured",
+                        "psnr_db": "not measured",
+                        "ssim": "not measured",
+                        "tokens_used": "not measured",
+                        "qa_confidence_pct": "not measured",
+                        "qa_accuracy_pct": "not measured",
+                        "source_recoveries": "not measured",
+                        "latency_s": "not measured"
                     },
                     {
                         "method": "Smart AI (Our System)",
-                        "description": "Joint Adaptive Semantic & Physical Encoding with Retrieval-Aware Source Recovery.",
+                        "description": "Calibrated Joint Adaptive Semantic & Physical Encoding with Retrieval-Aware Source Recovery.",
                         "size_bytes": comp_bytes,
-                        "size_formatted": f"{comp_bytes / (1024*1024):.2f} MB",
+                        "size_formatted": f"{comp_bytes / 1_000_000:.2f} MB",
                         "size_reduction_pct": saved_pct,
-                        "psnr_db": real_psnr,
-                        "ssim": real_ssim,
-                        "tokens_used": 450,
-                        "qa_accuracy_pct": 94.0,
-                        "source_recoveries": 3,
-                        "latency_s": 0.8
+                        "psnr_db": real_psnr if real_psnr is not None else "not measured",
+                        "ssim": real_ssim if real_ssim is not None else "not measured",
+                        "vmaf": real_vmaf if real_vmaf is not None else "not measured",
+                        "tokens_used": comp_res.get("tokens_used", "not measured"),
+                        "qa_confidence_pct": "not measured",
+                        "qa_accuracy_pct": "not measured",
+                        "source_recoveries": "not measured",
+                        "latency_s": comp_res.get("encode_time_sec", "not measured")
                     }
                 ],
                 "ablations": [
                     {
                         "variant": "Full Smart AI System",
                         "size_reduction_pct": saved_pct,
-                        "psnr_db": real_psnr,
-                        "ssim": real_ssim,
-                        "qa_accuracy_pct": 94.0,
-                        "description": "Complete joint optimization + redundancy modeling + source recovery."
+                        "psnr_db": real_psnr if real_psnr is not None else "not measured",
+                        "ssim": real_ssim if real_ssim is not None else "not measured",
+                        "qa_confidence_pct": "not measured",
+                        "qa_accuracy_pct": "not measured",
+                        "description": "Complete calibrated joint optimization + redundancy modeling + source recovery."
                     },
                     {
                         "variant": "Ablation A: Without Joint Optimization",
-                        "size_reduction_pct": max(10.0, saved_pct - 15.0),
-                        "psnr_db": round(real_psnr - 2.8, 2),
-                        "ssim": round(max(0.85, real_ssim - 0.04), 4),
-                        "qa_accuracy_pct": 77.5,
-                        "description": "Independent uniform quality allocation across segments; ignores semantic importance."
+                        "size_reduction_pct": "not measured",
+                        "psnr_db": "not measured",
+                        "ssim": "not measured",
+                        "qa_confidence_pct": "not measured",
+                        "qa_accuracy_pct": "not measured",
+                        "description": "Not measured in single-job view (run live comparative evaluation to measure)."
                     },
                     {
                         "variant": "Ablation B: Without Redundancy Scoring",
-                        "size_reduction_pct": max(5.0, saved_pct - 8.0),
-                        "psnr_db": round(real_psnr - 0.4, 2),
-                        "ssim": round(real_ssim - 0.01, 4),
-                        "qa_accuracy_pct": 86.5,
-                        "description": "Ignores segment-to-segment redundancy; over-allocates context to repetitive visuals."
+                        "size_reduction_pct": "not measured",
+                        "psnr_db": "not measured",
+                        "ssim": "not measured",
+                        "qa_confidence_pct": "not measured",
+                        "qa_accuracy_pct": "not measured",
+                        "description": "Not measured in single-job view (run live comparative evaluation to measure)."
                     },
                     {
                         "variant": "Ablation C: Without Source Recovery",
-                        "size_reduction_pct": saved_pct,
-                        "psnr_db": round(real_psnr + 0.3, 2),
-                        "ssim": round(real_ssim + 0.005, 4),
-                        "qa_accuracy_pct": 70.0,
-                        "description": "Disables on-demand original source re-inspection; answers strictly from compact tokens."
+                        "size_reduction_pct": "not measured",
+                        "psnr_db": "not measured",
+                        "ssim": "not measured",
+                        "qa_confidence_pct": "not measured",
+                        "qa_accuracy_pct": "not measured",
+                        "description": "Not measured in single-job view (run live comparative evaluation to measure)."
                     }
                 ]
             }
+            eff_eval_budget = comp_res.get("budget_bytes") or orig_bytes
+            eff_eval_bmet = comp_res.get("budget_met") if comp_res.get("budget_met") is not None else (comp_bytes <= eff_eval_budget)
+            evaluation_result["validation"] = validate_video_result(
+                original_path=real_input,
+                output_path=real_output,
+                original_metadata=metadata,
+                output_metadata=metadata.get("quality_check", {}).get("compressed_metadata"),
+                original_size_bytes=orig_bytes,
+                output_size_bytes=comp_bytes,
+                reported_size_reduction_pct=comp_res.get("size_reduction_pct", saved_pct),
+                reported_budget_met=eff_eval_bmet,
+                budget_bytes=eff_eval_budget,
+                psnr_db=real_psnr,
+                ssim=real_ssim,
+                vmaf=real_vmaf,
+                psnr_capped=bool(comp_res.get("psnr_capped", False)),
+                vmaf_model=comp_res.get("vmaf_model"),
+                vmaf_subsample=comp_res.get("vmaf_subsample"),
+                original_bitrate_kbps=comp_res.get("original_bitrate_kbps"),
+                output_bitrate_kbps=comp_res.get("output_bitrate_kbps"),
+                encode_time_sec=comp_res.get("encode_time_sec"),
+                crf_used=comp_res.get("crf_used"),
+                compression_mode=comp_res.get("compression_mode") or "fixed_crf",
+                execution_path=comp_res.get("execution_path") or "FIXED_CRF",
+                path_verified=comp_res.get("path_verified"),
+                fallback_used=comp_res.get("fallback_used"),
+                fallback_reason=comp_res.get("fallback_reason"),
+                segment_allocations=comp_res.get("segment_allocations"),
+            )
+            # These baseline rows are intentionally preserved exactly as before.
+            # The validation layer marks whether their values are measured or derived.
+            evaluation_result["validation"]["baseline_validation"] = {
+                "standard_ffmpeg": "derived_estimate",
+                "ordinary_summary": "derived_estimate",
+                "smart_ai": "measured_from_files" if real_input and real_output else "fallback_metric"
+            }
+            return evaluation_result
 
         # Check JASPER context store
         job = JasperContextStore.get_job(body.job_id)
@@ -478,13 +622,31 @@ async def evaluate_video_jasper(body: JasperEvalRequest):
         else:
             raise HTTPException(status_code=404, detail="No video available for evaluation benchmark.")
 
-    budget_v_bytes = max(100000, int((body.budget_v_mb or 10.0) * 1024 * 1024))
+    orig_input_size = os.path.getsize(target_filepath) if os.path.exists(target_filepath) else 10_000_000
+    budget_v_bytes = (
+        max(1000, int(body.budget_v_mb * 1_000_000))
+        if body.budget_v_mb is not None and body.budget_v_mb > 0
+        else JasperOptimizer.scale_budget_for_video(orig_input_size, target_ratio=0.55)
+    )
     res = await JasperEvaluator.run_comparative_evaluation(
         filepath=target_filepath,
         budget_v_bytes=budget_v_bytes,
         budget_t_tokens=body.budget_t_tokens or 800,
         lambda_tradeoff=body.lambda_tradeoff or 1.0
     )
+    # Full benchmark path already performs real encodes; add an independent
+    # consistency check over the returned numbers.
+    smart = next((b for b in res.get("baselines", []) if b.get("method") == "JASPER (Proposed)"), None)
+    res["validation"] = validate_video_result(
+        original_path=target_filepath,
+        output_path=None if not smart else None,
+        original_size_bytes=res.get("original_file", {}).get("size_bytes"),
+        output_size_bytes=smart.get("size_bytes") if smart else None,
+        reported_size_reduction_pct=smart.get("size_reduction_pct") if smart else None,
+        psnr_db=smart.get("psnr_db") if smart else None,
+        ssim=smart.get("ssim") if smart else None,
+    )
+    res["validation"]["benchmark_note"] = "Full comparative benchmark path executed real baseline encodes and metric measurements."
     return res
 
 

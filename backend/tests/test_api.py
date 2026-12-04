@@ -1,6 +1,10 @@
+import unittest
 from fastapi.testclient import TestClient
 from app.main import app
-import pytest
+try:
+    import pytest
+except ImportError:
+    pytest = None
 
 client = TestClient(app)
 
@@ -105,3 +109,20 @@ def test_upload_with_context():
     assert job.metadata["context_compression"]["enabled"] is True
     assert "code readable" in job.metadata["context_compression"]["context"]
     assert job.metadata["context_compression"]["category"] == "Code & Screencast"
+
+
+class ApiUnittestWrapper(unittest.TestCase):
+    def test_health_check_u(self):
+        test_health_check()
+
+    def test_list_jobs_u(self):
+        test_list_jobs()
+
+    def test_status_not_found_u(self):
+        test_status_not_found()
+
+    def test_context_compression_strategy_u(self):
+        test_context_compression_strategy()
+
+    def test_upload_with_context_u(self):
+        test_upload_with_context()

@@ -11,7 +11,15 @@ from fastapi.responses import FileResponse
 from ..config import settings
 from ..utils.logger import logger
 from ..utils.validation import is_safe_filename, validate_upload_file, validate_url
-from ..services.nvidia_video_ai import extract_qa_frames, ask_nvidia_vision, format_seconds
+from ..services.nvidia_video_ai import (
+    extract_qa_frames,
+    ask_nvidia_vision,
+    format_seconds,
+    resolve_vision_model,
+    DEFAULT_FAST_VISION_MODEL,
+    DEFAULT_FLAGSHIP_VISION_MODEL,
+    DEFAULT_OMNI_VISION_MODEL,
+)
 from ..services.video_downloader import download_video
 from ..jobs import manager
 
@@ -139,19 +147,25 @@ async def get_config():
     return {
         "has_nvidia_key": has_key,
         "masked_key": masked_key,
-        "default_model": settings.nvidia_model or "meta/llama-3.2-11b-vision-instruct",
+        "default_model": resolve_vision_model(settings.nvidia_model),
         "available_models": [
             {
-                "id": "meta/llama-3.2-11b-vision-instruct",
-                "name": "Llama 3.2 11B Vision Instruct",
-                "tag": "Recommended (Fast)",
-                "description": "Fast multimodal model with lower latency, agile video keyframe inspection and concept reasoning."
+                "id": DEFAULT_FLAGSHIP_VISION_MODEL,
+                "name": "Nemotron 3.5 Super VL 120B",
+                "tag": "Flagship Vision",
+                "description": "NVIDIA flagship vision-language model for deep multimodal reasoning and keyframe analysis."
             },
             {
-                "id": "meta/llama-3.2-90b-vision-instruct",
-                "name": "Llama 3.2 90B Vision Instruct",
-                "tag": "Flagship (Higher Latency)",
-                "description": "NVIDIA flagship vision model for deep multimodal reasoning. Note: may experience queue delay on NVIDIA NIM."
+                "id": DEFAULT_FAST_VISION_MODEL,
+                "name": "Nemotron 3.5 Bolt E4B",
+                "tag": "Recommended (Fast)",
+                "description": "Fast multimodal model with lower latency for agile video keyframe inspection."
+            },
+            {
+                "id": DEFAULT_OMNI_VISION_MODEL,
+                "name": "Nemotron 3 Nano Omni 30B",
+                "tag": "Balanced Omni",
+                "description": "Balanced omni multimodal reasoning model for technical and conceptual queries."
             }
         ]
     }
@@ -355,7 +369,7 @@ async def import_url_for_qa(payload: UrlQAUrlRequest):
 @router.post("/chat")
 async def chat_with_video(payload: ChatRequest):
     """
-    Ask a question about the video using NVIDIA Vision API (meta/llama-3.2-90b-vision-instruct).
+    Ask a question about the video using NVIDIA Vision API.
     """
     session = load_session(payload.session_id)
     if not session:

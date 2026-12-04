@@ -1,12 +1,22 @@
 import os
+import time
 import asyncio
 import subprocess
 import json
+from typing import Optional
 from ..jobs import manager
 from ..config import settings
 from ..utils.logger import logger
+from ..utils.ffmpeg import (
+    compute_bitrate_kbps,
+    extract_metadata,
+    get_encoder_environment,
+    probe_format_info,
+    probe_stream_path_metrics,
+)
+from .jasper_compression import compute_psnr_ssim, compute_vmaf
 
-async def process_compression(job_id: str, filepath: str):
+async def process_compression(job_id: str, filepath: str, budget_bytes: Optional[int] = None):
     """
     Phase 4: Compressing Video
     Applies the compression strategy generated in Phase 3.
@@ -54,6 +64,7 @@ async def process_compression(job_id: str, filepath: str):
 
         command = [
             settings.ffmpeg_path,
+            "-nostdin",
             "-y", # overwrite
             "-i", filepath,
         ]
@@ -98,6 +109,7 @@ async def process_compression(job_id: str, filepath: str):
         def run_ffmpeg():
             return subprocess.run(
                 command,
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -107,28 +119,70 @@ async def process_compression(job_id: str, filepath: str):
 
         manager.update_job(job_id, progress=50, message="Compressing video (this may take a while)...")
 
+        encode_start = time.perf_counter()
         result = await asyncio.to_thread(run_ffmpeg)
+        encode_time_sec = round(time.perf_counter() - encode_start, 2)
 
         if result.returncode != 0:
-            raise Exception(f"FFmpeg encoding failed (exit code {result.returncode}): {result.stderr.strip()[-500:]}")
+            raise Exception(f"FFmpeg encoding failed (exit code {result.returncode}): {(result.stderr or '').strip()[-500:]}")
 
-        if not os.path.exists(output_filepath):
-            raise Exception("FFmpeg completed but output file is missing.")
+        if not os.path.exists(output_filepath) or os.path.getsize(output_filepath) == 0:
+            raise Exception("FFmpeg completed but output file is missing or empty.")
 
-        # Record compression stats in metadata
-        original_size = os.path.getsize(filepath)
-        compressed_size = os.path.getsize(output_filepath)
-        
+        # Read container sizes via ffprobe format.size independently of validation's os.stat()
+        orig_fmt = await asyncio.to_thread(probe_format_info, filepath)
+        comp_fmt = await asyncio.to_thread(probe_format_info, output_filepath)
+        original_size = int(orig_fmt.get("size_bytes") or os.stat(filepath).st_size)
+        compressed_size = int(comp_fmt.get("size_bytes") or os.stat(output_filepath).st_size)
+        fallback_used = False
+        fallback_reason = ""
+        compression_mode = "fixed_crf"
+        execution_path = "FIXED_CRF"
+
         # Fallback: if the compressed video is larger than or equal to the original,
-        # it means the video is already highly compressed and we couldn't improve it.
-        # So we just keep the original file.
+        # keep the original file and log explicitly that single-pass fallback occurred.
         if compressed_size >= original_size:
-            logger.info(f"Compressed size ({compressed_size}) >= Original ({original_size}). Keeping original.")
+            fallback_used = True
+            compression_mode = "original_fallback"
+            execution_path = "ORIGINAL_FALLBACK"
+            fallback_reason = (
+                f"Encoded size ({compressed_size} B) >= original ({original_size} B); kept original file."
+            )
+            logger.warning(f"Job {job_id}: Fallback used — {fallback_reason}")
             import shutil
             shutil.copy2(filepath, output_filepath)
-            compressed_size = original_size
+            comp_fmt = await asyncio.to_thread(probe_format_info, output_filepath)
+            compressed_size = int(comp_fmt.get("size_bytes") or original_size)
             crf = "original"
             preset = "original"
+
+        size_reduction_pct = round(((original_size - compressed_size) / original_size) * 100.0, 2) if original_size > 0 else 0.0
+        plan_budget = optimization_plan.get("budget_bytes")
+        effective_budget_bytes = (
+            int(budget_bytes)
+            if budget_bytes is not None
+            else (int(plan_budget) if plan_budget else int(original_size))
+        )
+        budget_met = bool(compressed_size <= effective_budget_bytes)
+
+        # Measure real PSNR, SSIM, VMAF, canonical bitrates, and independent path verification
+        psnr_res = await compute_psnr_ssim(filepath, output_filepath)
+        vmaf_res = await compute_vmaf(filepath, output_filepath)
+        out_meta = await extract_metadata(output_filepath)
+        orig_bitrate_kbps = compute_bitrate_kbps(job.metadata, original_size, job.metadata.get("duration"))
+        out_bitrate_kbps = compute_bitrate_kbps(out_meta, compressed_size, out_meta.get("duration"))
+
+        path_metrics = await asyncio.to_thread(probe_stream_path_metrics, filepath, output_filepath)
+        orig_fps = float(job.metadata.get("fps") or out_meta.get("fps") or 30.0)
+        drift_limit = max(0.05, 1.5 / max(1.0, orig_fps))
+        pts_drift = path_metrics.get("pts_drift_s")
+        path_verified = (
+            (not fallback_used)
+            and bool(path_metrics.get("frame_count_match"))
+            and pts_drift is not None
+            and float(pts_drift) <= drift_limit
+        )
+        env_info = get_encoder_environment()
 
         manager.update_job(
             job_id,
@@ -137,13 +191,36 @@ async def process_compression(job_id: str, filepath: str):
             message="Video compression complete.",
             output_file=output_filepath
         )
-        
+
         new_metadata = job.metadata.copy()
         new_metadata["compression_results"] = {
             "crf_used": crf,
             "preset_used": preset,
             "original_size_bytes": original_size,
-            "compressed_size_bytes": compressed_size
+            "compressed_size_bytes": compressed_size,
+            "size_reduction_pct": size_reduction_pct,
+            "budget_bytes": effective_budget_bytes,
+            "budget_met": budget_met,
+            "original_bitrate_kbps": orig_bitrate_kbps,
+            "output_bitrate_kbps": out_bitrate_kbps,
+            "encode_time_sec": encode_time_sec,
+            "compression_mode": compression_mode,
+            "execution_path": execution_path,
+            "path_verified": path_verified,
+            "path_metrics": path_metrics,
+            "fallback_used": fallback_used,
+            "fallback_reason": fallback_reason,
+            "psnr_db": psnr_res.get("psnr_db"),
+            "ssim": psnr_res.get("ssim"),
+            "psnr_capped": bool(psnr_res.get("psnr_capped", False)),
+            "vmaf": vmaf_res.get("vmaf"),
+            "vmaf_model": vmaf_res.get("vmaf_model"),
+            "vmaf_subsample": vmaf_res.get("vmaf_subsample"),
+            "environment": {
+                **env_info,
+                "preset": preset,
+                "command_lines": [" ".join(command)],
+            },
         }
         
         # Generate Highlight Reel

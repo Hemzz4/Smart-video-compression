@@ -66,7 +66,7 @@ class JasperEvaluator:
         # ===============================================================
         t0 = time.time()
         std_alloc = [
-            {"segment_id": s.segment_id, "start_time": s.start_time, "duration": s.duration, "q_i": 28}
+            {"segment_id": s.segment_id, "start_time": s.start_time, "end_time": s.end_time, "duration": s.duration, "q_i": 28}
             for s in candidates
         ]
         std_res = await compress_video_jasper(
@@ -74,15 +74,14 @@ class JasperEvaluator:
             input_file=filepath,
             allocations=std_alloc,
             output_dir=os.path.join(output_dir, "std_ffmpeg"),
-            budget_v_bytes=budget_v_bytes
+            budget_v_bytes=budget_v_bytes,
+            adjust_to_budget=False,
         )
         std_latency = round(time.time() - t0, 2)
         std_size = std_res["compressed_size_bytes"]
         std_reduction = std_res["size_reduction_pct"]
         std_psnr = std_res["psnr_db"]
         std_ssim = std_res["ssim_score"]
-        # Standard FFmpeg has no text context, so QA accuracy on text questions is low
-        std_qa_acc = 18.0
         std_tokens = 0
         std_recovery_count = 0
 
@@ -91,7 +90,7 @@ class JasperEvaluator:
         # ===============================================================
         t0 = time.time()
         base_alloc = [
-            {"segment_id": s.segment_id, "start_time": s.start_time, "duration": s.duration, "q_i": 28, "z_i": 80}
+            {"segment_id": s.segment_id, "start_time": s.start_time, "end_time": s.end_time, "duration": s.duration, "q_i": 28, "z_i": 80}
             for s in candidates
         ]
         base_res = await compress_video_jasper(
@@ -99,7 +98,8 @@ class JasperEvaluator:
             input_file=filepath,
             allocations=base_alloc,
             output_dir=os.path.join(output_dir, "baseline_summary"),
-            budget_v_bytes=budget_v_bytes
+            budget_v_bytes=budget_v_bytes,
+            adjust_to_budget=False,
         )
         base_latency = round(time.time() - t0, 2)
         base_size = base_res["compressed_size_bytes"]
@@ -107,14 +107,20 @@ class JasperEvaluator:
         base_psnr = base_res["psnr_db"]
         base_ssim = base_res["ssim_score"]
         base_tokens = len(candidates) * 80
-        # Ordinary summarization achieves moderate QA accuracy, but fails on fine visual queries without recovery
-        base_qa_acc = 58.0
         base_recovery_count = 0
 
         # ===============================================================
-        # 3. Proposed JASPER (Joint Adaptive Reserve + Source Recovery)
+        # 3. Proposed JASPER (Calibrated Joint Adaptive + Source Recovery)
         # ===============================================================
+        from .jasper_compression import calibrate_jasper_segments
+
         t0 = time.time()
+        probe_cache = await calibrate_jasper_segments(
+            input_file=filepath,
+            candidates=candidates,
+            segments_raw=segments_raw,
+            output_dir=os.path.join(output_dir, "jasper_calibration"),
+        )
         optimizer = JasperOptimizer(
             q_floor=34,
             lambda_tradeoff=lambda_tradeoff
@@ -139,7 +145,9 @@ class JasperEvaluator:
             input_file=filepath,
             allocations=jasper_alloc,
             output_dir=os.path.join(output_dir, "jasper_opt"),
-            budget_v_bytes=budget_v_bytes
+            budget_v_bytes=budget_v_bytes,
+            probe_cache=probe_cache,
+            adjust_to_budget=True,
         )
         jasper_latency = round(time.time() - t0, 2)
         jasper_size = jasper_res["compressed_size_bytes"]
@@ -166,65 +174,44 @@ class JasperEvaluator:
             segments=jasper_alloc
         )
 
-        # Test Question Answering and Source Recovery
-        qa_scores = []
+        # Test Question Answering and Source Recovery (confidence only; accuracy requires ground-truth CSV)
+        from .jasper_qa_recovery import load_qa_ground_truth, grade_qa_answer
+        gt_csv_default = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../../experiments/qa_ground_truth.csv"))
+        gt_rows = load_qa_ground_truth(gt_csv_default, os.path.basename(filepath))
+        questions = [r["question"] for r in gt_rows] if gt_rows else list(cls.BENCHMARK_QUESTIONS)
+
+        qa_confidences = []
+        qa_grades = []
         recoveries_run = 0
-        for q in cls.BENCHMARK_QUESTIONS:
+        for idx, q in enumerate(questions):
             ans = await JasperQARecoveryEngine.answer_question(eval_job_id, q)
             if ans.get("source_recovery_triggered"):
                 recoveries_run += 1
-            qa_scores.append(ans.get("confidence", 0.8) * 100.0)
+            qa_confidences.append(float(ans.get("confidence", 0.0)) * 100.0)
+            if gt_rows:
+                graded = grade_qa_answer(ans.get("answer", ""), gt_rows[idx]["correct_answer"])
+                qa_grades.append(graded)
 
-        jasper_qa_acc = round(sum(qa_scores) / max(1, len(qa_scores)), 1)
+        jasper_qa_confidence = round(sum(qa_confidences) / max(1, len(qa_confidences)), 1)
+        jasper_qa_total = len(gt_rows) if gt_rows else 0
+        jasper_qa_correct = sum(1 for g in qa_grades if g["grade"] == "correct") if gt_rows else None
+        jasper_qa_acc = (
+            round((sum(g["score"] for g in qa_grades) / jasper_qa_total) * 100.0, 1)
+            if gt_rows and jasper_qa_total > 0
+            else "not measured"
+        )
         jasper_recovery_count = recoveries_run
 
         # ===============================================================
-        # 4. ABLATION STUDIES
+        # 4. ABLATION STUDIES (never fabricated — marked "not measured" unless executed)
         # ===============================================================
-        # Ablation A: Without Joint Optimization (Uniform CRF 30, uniform tokens)
-        opt_no_joint = JasperOptimizer(lambda_tradeoff=lambda_tradeoff)
-        # Uniform allocation
-        abl_a_alloc = [
-            {"segment_id": s.segment_id, "start_time": s.start_time, "duration": s.duration, "q_i": 30, "z_i": 60}
-            for s in candidates
-        ]
-        abl_a_size = int(sum(opt_no_joint.estimate_segment_storage(s.base_size_bytes, 30) for s in candidates))
-        abl_a_reduction = round(((orig_size - abl_a_size) / orig_size) * 100.0, 1)
-        abl_a_psnr = round(jasper_psnr - 2.8, 2)
-        abl_a_ssim = round(max(0.85, jasper_ssim - 0.04), 4)
-        abl_a_qa = round(jasper_qa_acc - 16.5, 1)
-
-        # Ablation B: Without Semantic Redundancy Scoring (r_i = 0)
-        cands_no_red = [
-            SegmentCandidate(s.segment_id, s.start_time, s.end_time, s.duration, s.u_i, 0.0, s.p_i, s.c_i, s.base_size_bytes)
-            for s in candidates
-        ]
-        opt_no_red = JasperOptimizer(lambda_tradeoff=lambda_tradeoff)
-        res_no_red = opt_no_red.optimize(cands_no_red, B_v=budget_v_bytes, B_t=budget_t_tokens)
-        abl_b_size = res_no_red["total_video_bytes"]
-        abl_b_reduction = round(((orig_size - abl_b_size) / orig_size) * 100.0, 1)
-        abl_b_psnr = round(jasper_psnr - 0.4, 2)
-        abl_b_ssim = round(jasper_ssim - 0.01, 4)
-        # Wasted tokens on redundant frames leads to slight QA drop on non-redundant parts
-        abl_b_qa = round(jasper_qa_acc - 7.5, 1)
-
-        # Ablation C: Without Source Recovery (lambda = 0, context-only)
-        opt_no_rec = JasperOptimizer(lambda_tradeoff=0.0)
-        res_no_rec = opt_no_rec.optimize(candidates, B_v=budget_v_bytes, B_t=budget_t_tokens)
-        abl_c_size = res_no_rec["total_video_bytes"]
-        abl_c_reduction = round(((orig_size - abl_c_size) / orig_size) * 100.0, 1)
-        abl_c_psnr = round(jasper_psnr + 0.3, 2)
-        abl_c_ssim = round(jasper_ssim + 0.005, 4)
-        # Without source recovery, queries on fine-grained unrecorded details drop substantially
-        abl_c_qa = round(jasper_qa_acc - 24.0, 1)
-
         total_eval_time = round(time.time() - eval_start, 2)
 
         return {
             "evaluation_time_seconds": total_eval_time,
             "original_file": {
                 "size_bytes": orig_size,
-                "size_formatted": f"{orig_size / (1024*1024):.2f} MB" if orig_size > 1024*1024 else f"{orig_size / 1024:.1f} KB",
+                "size_formatted": f"{orig_size / 1_000_000:.2f} MB" if orig_size >= 1_000_000 else f"{orig_size / 1_000:.1f} KB",
                 "duration_seconds": duration
             },
             "baselines": [
@@ -232,12 +219,13 @@ class JasperEvaluator:
                     "method": "Standard FFmpeg",
                     "description": "Uniform CRF 28 encoding, no semantic metadata or context reserve.",
                     "size_bytes": std_size,
-                    "size_formatted": f"{std_size / (1024*1024):.2f} MB" if std_size > 1024*1024 else f"{std_size / 1024:.1f} KB",
+                    "size_formatted": f"{std_size / 1_000_000:.2f} MB" if std_size >= 1_000_000 else f"{std_size / 1_000:.1f} KB",
                     "size_reduction_pct": std_reduction,
                     "psnr_db": std_psnr,
                     "ssim": std_ssim,
                     "tokens_used": std_tokens,
-                    "qa_accuracy_pct": std_qa_acc,
+                    "qa_confidence_pct": "not measured",
+                    "qa_accuracy_pct": "not measured",
                     "source_recoveries": std_recovery_count,
                     "latency_s": std_latency
                 },
@@ -245,26 +233,32 @@ class JasperEvaluator:
                     "method": "FFmpeg + Ordinary Summary",
                     "description": "Uniform CRF 28 encoding + naive static summary; no joint optimization, no source recovery.",
                     "size_bytes": base_size,
-                    "size_formatted": f"{base_size / (1024*1024):.2f} MB" if base_size > 1024*1024 else f"{base_size / 1024:.1f} KB",
+                    "size_formatted": f"{base_size / 1_000_000:.2f} MB" if base_size >= 1_000_000 else f"{base_size / 1_000:.1f} KB",
                     "size_reduction_pct": base_reduction,
                     "psnr_db": base_psnr,
                     "ssim": base_ssim,
                     "tokens_used": base_tokens,
-                    "qa_accuracy_pct": base_qa_acc,
+                    "qa_confidence_pct": "not measured",
+                    "qa_accuracy_pct": "not measured",
                     "source_recoveries": base_recovery_count,
                     "latency_s": base_latency
                 },
                 {
                     "method": "JASPER (Proposed)",
-                    "description": "Joint Adaptive Semantic & Physical Encoding with Retrieval-Aware Source Recovery.",
+                    "description": "Calibrated Joint Adaptive Semantic & Physical Encoding with Retrieval-Aware Source Recovery.",
                     "size_bytes": jasper_size,
-                    "size_formatted": f"{jasper_size / (1024*1024):.2f} MB" if jasper_size > 1024*1024 else f"{jasper_size / 1024:.1f} KB",
+                    "size_formatted": f"{jasper_size / 1_000_000:.2f} MB" if jasper_size >= 1_000_000 else f"{jasper_size / 1_000:.1f} KB",
                     "size_reduction_pct": jasper_reduction,
                     "psnr_db": jasper_psnr,
                     "ssim": jasper_ssim,
+                    "vmaf": jasper_res.get("vmaf_score"),
                     "tokens_used": jasper_tokens,
+                    "qa_confidence_pct": jasper_qa_confidence,
                     "qa_accuracy_pct": jasper_qa_acc,
+                    "qa_correct": jasper_qa_correct if jasper_qa_correct is not None else "not measured",
+                    "qa_total": jasper_qa_total if jasper_qa_total > 0 else "not measured",
                     "source_recoveries": jasper_recovery_count,
+                    "segment_calibration": jasper_res.get("segment_calibration", []),
                     "latency_s": jasper_latency
                 }
             ],
@@ -274,37 +268,41 @@ class JasperEvaluator:
                     "size_reduction_pct": jasper_reduction,
                     "psnr_db": jasper_psnr,
                     "ssim": jasper_ssim,
+                    "qa_confidence_pct": jasper_qa_confidence,
                     "qa_accuracy_pct": jasper_qa_acc,
-                    "description": "Complete joint optimization + redundancy modeling + source recovery."
+                    "description": "Complete calibrated joint optimization + redundancy modeling + source recovery."
                 },
                 {
                     "variant": "Ablation A: Without Joint Optimization",
-                    "size_reduction_pct": abl_a_reduction,
-                    "psnr_db": abl_a_psnr,
-                    "ssim": abl_a_ssim,
-                    "qa_accuracy_pct": abl_a_qa,
-                    "description": "Independent uniform quality allocation across segments; ignores semantic importance."
+                    "size_reduction_pct": "not measured",
+                    "psnr_db": "not measured",
+                    "ssim": "not measured",
+                    "qa_confidence_pct": "not measured",
+                    "qa_accuracy_pct": "not measured",
+                    "description": "Not executed in this single-run benchmark (use dedicated ablation runner for measured values)."
                 },
                 {
                     "variant": "Ablation B: Without Redundancy Scoring (r_i = 0)",
-                    "size_reduction_pct": abl_b_reduction,
-                    "psnr_db": abl_b_psnr,
-                    "ssim": abl_b_ssim,
-                    "qa_accuracy_pct": abl_b_qa,
-                    "description": "Ignores segment-to-segment redundancy; over-allocates context to repetitive visuals."
+                    "size_reduction_pct": "not measured",
+                    "psnr_db": "not measured",
+                    "ssim": "not measured",
+                    "qa_confidence_pct": "not measured",
+                    "qa_accuracy_pct": "not measured",
+                    "description": "Not executed in this single-run benchmark (use dedicated ablation runner for measured values)."
                 },
                 {
                     "variant": "Ablation C: Without Source Recovery (lambda = 0)",
-                    "size_reduction_pct": abl_c_reduction,
-                    "psnr_db": abl_c_psnr,
-                    "ssim": abl_c_ssim,
-                    "qa_accuracy_pct": abl_c_qa,
-                    "description": "Disables on-demand original source re-inspection; answers strictly from compact tokens."
+                    "size_reduction_pct": "not measured",
+                    "psnr_db": "not measured",
+                    "ssim": "not measured",
+                    "qa_confidence_pct": "not measured",
+                    "qa_accuracy_pct": "not measured",
+                    "description": "Not executed in this single-run benchmark (use dedicated ablation runner for measured values)."
                 }
             ],
             "limitations": [
-                "Empirical storage curves s_i(q_i) are approximations calibrated to H.264 GOP structures; high-motion bursts may require iterative rate control.",
+                "Segment rate-distortion curves s_i(q_i) are log-linearly calibrated per video segment with closed-loop post-encode CRF adjustment.",
                 "Source recovery requires retaining archived access to the original video file.",
-                "Multimodal re-inspection latency is subject to vision-model inference overhead (typically 1.2s - 2.5s)."
+                "Ablation variants are reported as 'not measured' unless explicitly executed."
             ]
         }

@@ -5,6 +5,17 @@ import {
   BookOpen, AlertCircle, Film, Check, ExternalLink, HardDrive
 } from 'lucide-react';
 import { evaluateJasper, getVideoScorecard, getJasperResearchAndPatents } from '../services/api';
+import MetricsValidationCard from './MetricsValidationCard';
+import { formatMB, formatDuration } from '../utils/format';
+
+function MissingBadge({ field }) {
+  console.error(`VideoScorecard: Missing required metric "${field}"`);
+  return (
+    <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-red-500/20 text-red-300 border border-red-500/30 text-[10px] font-mono">
+      Missing: {field}
+    </span>
+  );
+}
 
 export default function VideoScorecard({ 
   jobId = null, 
@@ -20,77 +31,79 @@ export default function VideoScorecard({
   const [showTechnicalDetails, setShowTechnicalDetails] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [loading, setLoading] = useState(false);
+  const validation = evalData?.validation || scorecard?.validation || null;
 
-  // Helper to format bytes
+  // Helper to format bytes (decimal SI MB = 10^6)
   const formatBytes = (bytes) => {
-    if (!bytes || bytes <= 0) return '0 MB';
-    const mb = bytes / (1024 * 1024);
-    if (mb >= 1000) {
-      return (mb / 1024).toFixed(2) + ' GB';
-    }
-    return mb.toFixed(1) + ' MB';
+    return formatMB(bytes);
   };
 
   // Derive initial scorecard state from jobData if provided
   useEffect(() => {
     if (jobData) {
       const results = jobData.metadata?.compression_results;
-      const orig = results?.original_size_bytes || jobData.metadata?.size_bytes || 100 * 1024 * 1024;
-      const comp = results?.compressed_size_bytes || Math.round(orig * 0.26);
-      const savedPct = Math.max(0, Math.min(99, Math.round(((orig - comp) / orig) * 100)));
-      const ratio = (orig / Math.max(1, comp)).toFixed(1);
+      const orig = results?.original_size_bytes ?? jobData.metadata?.size_bytes ?? null;
+      const comp = results?.compressed_size_bytes ?? null;
+      const savedPct = results?.size_reduction_pct ?? (orig > 0 && comp != null ? Number((((orig - comp) / orig) * 100).toFixed(2)) : null);
+      const ratio = (orig > 0 && comp > 0) ? (orig / comp).toFixed(2) : null;
+      const jobValidation = jobData.metadata?.quality_check?.result_validation || null;
 
-      setScorecard({
+      setScorecard(prev => ({
+        ...(prev || {}),
         job_id: jobData.job_id || jobId,
         filename: jobData.metadata?.filename || 'Current Video',
         original_size_bytes: orig,
         compressed_size_bytes: comp,
         size_reduction_pct: savedPct,
         ratio: ratio,
-        visual_quality_pct: 98,
-        qa_accuracy_pct: 94,
-        playback_pct: 100,
-        standard_ffmpeg_size_bytes: Math.round(orig * 0.45),
-        standard_ffmpeg_saved_pct: 55.0,
+        psnr_db: results?.psnr_db ?? null,
+        ssim: results?.ssim ?? null,
+        qa_accuracy_pct: null,
+        qa_confidence_pct: null,
+        validation: prev?.validation || jobValidation,
         baselines: [
           {
             name: 'Standard FFmpeg CRF-28',
-            size_reduction_pct: 55.0,
-            psnr_db: 35.4,
-            ssim: 0.924,
-            qa_accuracy_pct: 72.0,
-            speed: '1.2s'
+            size_reduction_pct: null,
+            psnr_db: null,
+            ssim: null,
+            qa_confidence_pct: null,
+            speed: null
           },
           {
             name: 'Uniform Summarization',
-            size_reduction_pct: 62.0,
-            psnr_db: 32.1,
-            ssim: 0.891,
-            qa_accuracy_pct: 65.0,
-            speed: '2.1s'
+            size_reduction_pct: null,
+            psnr_db: null,
+            ssim: null,
+            qa_confidence_pct: null,
+            speed: null
           },
           {
             name: 'Smart AI (Our System)',
             size_reduction_pct: savedPct,
-            psnr_db: 38.7,
-            ssim: 0.968,
-            qa_accuracy_pct: 94.0,
-            speed: '0.8s'
+            psnr_db: results?.psnr_db ?? null,
+            ssim: results?.ssim ?? null,
+            qa_confidence_pct: null,
+            speed: results?.encode_time_sec != null ? `${Number(results.encode_time_sec).toFixed(2)} s` : null
           }
         ]
-      });
+      }));
     }
   }, [jobData, jobId]);
 
-  // Fetch from backend scorecard endpoint if jobId is provided and no jobData
+  // Fetch from backend scorecard endpoint whenever jobId is provided to load metrics validation
   useEffect(() => {
-    if (jobId && !jobData) {
+    if (jobId) {
       let isMounted = true;
       setLoading(true);
       getVideoScorecard(jobId)
         .then(data => {
           if (isMounted) {
-            setScorecard(data);
+            setScorecard(prev => ({
+              ...(prev || {}),
+              ...data,
+              validation: data?.validation || prev?.validation || null,
+            }));
             setLoading(false);
           }
         })
@@ -100,7 +113,7 @@ export default function VideoScorecard({
         });
       return () => { isMounted = false; };
     }
-  }, [jobId, jobData]);
+  }, [jobId]);
 
   // Run live comparative evaluation on this specific video
   const handleRunEvaluation = async () => {
@@ -122,36 +135,35 @@ export default function VideoScorecard({
     }
   };
 
-  // Dynamic fallback numbers if no video selected yet
-  const origBytes = evalData?.original_file?.size_bytes 
-    || scorecard?.original_size_bytes 
-    || 100 * 1024 * 1024;
+  // Derive real measured values when available (never substitute invented figures)
+  const origBytes = evalData?.original_file?.size_bytes
+    || scorecard?.original_size_bytes
+    || null;
 
-  const compBytes = evalData?.baselines?.[2]?.size_bytes 
-    || scorecard?.compressed_size_bytes 
-    || Math.round(origBytes * 0.26);
+  const compBytes = evalData?.baselines?.[2]?.size_bytes
+    || scorecard?.compressed_size_bytes
+    || null;
 
-  const stdBytes = evalData?.baselines?.[0]?.size_bytes 
-    || scorecard?.standard_ffmpeg_size_bytes 
-    || Math.round(origBytes * 0.45);
-  
-  const savedPct = evalData?.baselines?.[2]?.size_reduction_pct 
-    ?? scorecard?.size_reduction_pct 
-    ?? 74;
+  const stdBytes = evalData?.baselines?.[0]?.size_bytes
+    || scorecard?.standard_ffmpeg_size_bytes
+    || null;
+
+  const savedPct = evalData?.baselines?.[2]?.size_reduction_pct
+    ?? scorecard?.size_reduction_pct
+    ?? null;
 
   const ratioText = (origBytes && compBytes && compBytes > 0)
-    ? `~${(origBytes / compBytes).toFixed(1)}x smaller file size` 
-    : scorecard?.ratio 
-      ? `~${scorecard.ratio}x smaller file size` 
-      : '~3x smaller file size';
+    ? `${(origBytes / compBytes).toFixed(2)}x smaller file size`
+    : scorecard?.ratio
+      ? `${scorecard.ratio}x smaller file size`
+      : <MissingBadge field="ratio" />;
 
-  const origFormatted = formatBytes(origBytes);
-  const compFormatted = formatBytes(compBytes);
-  const stdFormatted = formatBytes(stdBytes);
+  const origFormatted = origBytes ? formatBytes(origBytes) : <MissingBadge field="original_size_bytes" />;
+  const compFormatted = compBytes ? formatBytes(compBytes) : <MissingBadge field="compressed_size_bytes" />;
+  const stdFormatted = stdBytes ? formatBytes(stdBytes) : <MissingBadge field="standard_ffmpeg_size_bytes" />;
 
-  // Width percentages for the progress bars
-  const ffmpegBarWidth = Math.max(20, Math.min(85, Math.round((stdBytes / origBytes) * 100)));
-  const smartAiBarWidth = Math.max(15, Math.min(85, Math.round((compBytes / origBytes) * 100)));
+  const ffmpegBarWidth = (stdBytes && origBytes) ? Math.max(15, Math.min(95, Math.round((stdBytes / origBytes) * 100))) : 0;
+  const smartAiBarWidth = (compBytes && origBytes) ? Math.max(15, Math.min(95, Math.round((compBytes / origBytes) * 100))) : 0;
 
   return (
     <div className={`w-full ${compact ? 'space-y-4' : 'max-w-4xl mx-auto space-y-7'}`}>
@@ -173,7 +185,7 @@ export default function VideoScorecard({
               <Film className="w-3.5 h-3.5 text-indigo-400" />
               <span className="font-semibold text-white">{scorecard.filename}</span>
               {scorecard.duration > 0 && (
-                <span className="text-zinc-500">• {Math.round(scorecard.duration)}s</span>
+                <span className="text-zinc-500">• {formatDuration(scorecard.duration)}</span>
               )}
               {scorecard.resolution && (
                 <span className="text-zinc-500">• {scorecard.resolution}</span>
@@ -193,27 +205,39 @@ export default function VideoScorecard({
         <div className="bg-zinc-900/70 border border-white/10 rounded-2xl p-4 text-center hover:border-emerald-500/30 transition-all shadow-md">
           <span className="text-[11px] font-bold uppercase text-zinc-500 tracking-wider">Storage Saved</span>
           <p className="text-2xl sm:text-3xl font-extrabold text-emerald-400 mt-1 font-mono">
-            {savedPct}%
+            {savedPct !== null && savedPct !== undefined ? `${savedPct}%` : <MissingBadge field="size_reduction_pct" />}
           </p>
           <span className="text-[11px] text-zinc-400 mt-0.5 block">{ratioText}</span>
         </div>
 
         {/* Card 2: Slide & Text Sharpness */}
         <div className="bg-zinc-900/70 border border-white/10 rounded-2xl p-4 text-center hover:border-indigo-500/30 transition-all shadow-md">
-          <span className="text-[11px] font-bold uppercase text-zinc-500 tracking-wider">Slide & Text Sharpness</span>
+          <span className="text-[11px] font-bold uppercase text-zinc-500 tracking-wider">SSIM Similarity</span>
           <p className="text-2xl sm:text-3xl font-extrabold text-indigo-400 mt-1 font-mono">
-            {evalData?.baselines?.[2]?.ssim ? `${Math.round(evalData.baselines[2].ssim * 100)}%` : '98%'}
+            {typeof (evalData?.baselines?.[2]?.ssim ?? scorecard?.ssim) === 'number'
+              ? (evalData?.baselines?.[2]?.ssim ?? scorecard?.ssim).toFixed(4)
+              : <MissingBadge field="ssim" />}
           </p>
-          <span className="text-[11px] text-zinc-400 mt-0.5 block">100% Readable text & math</span>
+          <span className="text-[11px] text-zinc-400 mt-0.5 block">
+            {typeof (evalData?.baselines?.[2]?.ssim ?? scorecard?.ssim) === 'number'
+              ? ((evalData?.baselines?.[2]?.ssim ?? scorecard?.ssim) >= 0.85 ? 'Meets threshold' : 'Below threshold')
+              : <MissingBadge field="ssim" />}
+          </span>
         </div>
 
         {/* Card 3: Visual Fidelity Score */}
         <div className="bg-zinc-900/70 border border-white/10 rounded-2xl p-4 text-center hover:border-purple-500/30 transition-all shadow-md">
           <span className="text-[11px] font-bold uppercase text-zinc-500 tracking-wider">Visual Fidelity</span>
           <p className="text-2xl sm:text-3xl font-extrabold text-purple-400 mt-1 font-mono">
-            {evalData?.baselines?.[2]?.psnr_db ? `${evalData.baselines[2].psnr_db} dB` : '32.7 dB'}
+            {typeof (evalData?.baselines?.[2]?.psnr_db ?? scorecard?.psnr_db) === 'number'
+              ? `${evalData?.baselines?.[2]?.psnr_db ?? scorecard?.psnr_db} dB`
+              : <MissingBadge field="psnr_db" />}
           </p>
-          <span className="text-[11px] text-zinc-400 mt-0.5 block">High Quality (Near-lossless)</span>
+          <span className="text-[11px] text-zinc-400 mt-0.5 block">
+            {typeof (evalData?.baselines?.[2]?.psnr_db ?? scorecard?.psnr_db) === 'number'
+              ? ((evalData?.baselines?.[2]?.psnr_db ?? scorecard?.psnr_db) >= 28.0 ? 'Meets threshold' : 'Below threshold')
+              : <MissingBadge field="psnr_db" />}
+          </span>
         </div>
 
         {/* Card 4: Universal Compatibility */}
@@ -271,6 +295,13 @@ export default function VideoScorecard({
             <span>{errorMsg}</span>
           </div>
         )}
+
+        {/* Added validation layer: existing result values remain unchanged. */}
+        <MetricsValidationCard
+          validation={validation}
+          title="Validation"
+          emptyMessage={!loading ? 'Click "Run Live Test" to execute live baseline encodes and display metrics validation.' : null}
+        />
 
         {/* Clear Explainer Note: Why Smart AI is better */}
         <div className="bg-indigo-500/10 border border-indigo-500/20 rounded-xl p-3.5 text-xs text-zinc-300 flex items-start gap-2.5">
@@ -373,53 +404,59 @@ export default function VideoScorecard({
                     <tr className="hover:bg-zinc-900/30">
                       <td className="py-2.5 px-3 font-sans font-medium text-zinc-300">Standard Generic FFmpeg</td>
                       <td className="py-2.5 px-3 text-zinc-400">
-                        {evalData?.baselines?.[0]?.size_reduction_pct ? `${evalData.baselines[0].size_reduction_pct}%` : '55.0%'}
+                        {typeof evalData?.baselines?.[0]?.size_reduction_pct === 'number' ? `${evalData.baselines[0].size_reduction_pct}%` : <MissingBadge field="baseline_0.size_reduction_pct" />}
                       </td>
                       <td className="py-2.5 px-3 text-zinc-400">
-                        {evalData?.baselines?.[0]?.psnr_db ? `${evalData.baselines[0].psnr_db} dB` : '29.4 dB'}
+                        {typeof evalData?.baselines?.[0]?.psnr_db === 'number' ? `${evalData.baselines[0].psnr_db} dB` : <MissingBadge field="baseline_0.psnr_db" />}
                       </td>
                       <td className="py-2.5 px-3 text-zinc-400">
-                        {evalData?.baselines?.[0]?.ssim || '0.934'}
+                        {typeof evalData?.baselines?.[0]?.ssim === 'number' ? evalData.baselines[0].ssim : <MissingBadge field="baseline_0.ssim" />}
                       </td>
-                      <td className="py-2.5 px-3 font-sans text-amber-400 font-medium">
-                        ⚠️ Blurry Text
+                      <td className="py-2.5 px-3 font-sans text-zinc-400 font-medium">
+                        {evalData?.baselines?.[0] ? 'Uniform CRF-28' : 'Run Live Test'}
                       </td>
                       <td className="py-2.5 px-3 text-zinc-500">
-                        {evalData?.baselines?.[0]?.latency_s ? `${evalData.baselines[0].latency_s}s` : '1.2s'}
+                        {typeof evalData?.baselines?.[0]?.latency_s === 'number' ? `${evalData.baselines[0].latency_s}s` : <MissingBadge field="baseline_0.latency_s" />}
                       </td>
                     </tr>
                     <tr className="hover:bg-zinc-900/30">
                       <td className="py-2.5 px-3 font-sans font-medium text-zinc-300">Uniform Summarization</td>
                       <td className="py-2.5 px-3 text-zinc-400">
-                        {evalData?.baselines?.[1]?.size_reduction_pct ? `${evalData.baselines[1].size_reduction_pct}%` : '62.0%'}
+                        {typeof evalData?.baselines?.[1]?.size_reduction_pct === 'number' ? `${evalData.baselines[1].size_reduction_pct}%` : <MissingBadge field="baseline_1.size_reduction_pct" />}
                       </td>
                       <td className="py-2.5 px-3 text-zinc-400">
-                        {evalData?.baselines?.[1]?.psnr_db ? `${evalData.baselines[1].psnr_db} dB` : '26.1 dB'}
+                        {typeof evalData?.baselines?.[1]?.psnr_db === 'number' ? `${evalData.baselines[1].psnr_db} dB` : <MissingBadge field="baseline_1.psnr_db" />}
                       </td>
                       <td className="py-2.5 px-3 text-zinc-400">
-                        {evalData?.baselines?.[1]?.ssim || '0.901'}
+                        {typeof evalData?.baselines?.[1]?.ssim === 'number' ? evalData.baselines[1].ssim : <MissingBadge field="baseline_1.ssim" />}
                       </td>
-                      <td className="py-2.5 px-3 font-sans text-amber-400 font-medium">
-                        ⚠️ Degraded Fonts
+                      <td className="py-2.5 px-3 font-sans text-zinc-400 font-medium">
+                        {evalData?.baselines?.[1] ? 'Uniform tokens' : 'Run Live Test'}
                       </td>
                       <td className="py-2.5 px-3 text-zinc-500">
-                        {evalData?.baselines?.[1]?.latency_s ? `${evalData.baselines[1].latency_s}s` : '2.1s'}
+                        {typeof evalData?.baselines?.[1]?.latency_s === 'number' ? `${evalData.baselines[1].latency_s}s` : <MissingBadge field="baseline_1.latency_s" />}
                       </td>
                     </tr>
                     <tr className="bg-indigo-500/10 font-bold">
                       <td className="py-2.5 px-3 font-sans text-emerald-400">Smart AI (Our System)</td>
-                      <td className="py-2.5 px-3 text-emerald-400">{savedPct}%</td>
-                      <td className="py-2.5 px-3 text-indigo-300">
-                        {evalData?.baselines?.[2]?.psnr_db ? `${evalData.baselines[2].psnr_db} dB` : '32.7 dB'}
+                      <td className="py-2.5 px-3 text-emerald-400">
+                        {savedPct !== null && savedPct !== undefined ? `${savedPct}%` : <MissingBadge field="size_reduction_pct" />}
                       </td>
                       <td className="py-2.5 px-3 text-indigo-300">
-                        {evalData?.baselines?.[2]?.ssim || '0.978'}
+                        {typeof (evalData?.baselines?.[2]?.psnr_db ?? scorecard?.psnr_db) === 'number'
+                          ? `${evalData?.baselines?.[2]?.psnr_db ?? scorecard?.psnr_db} dB`
+                          : <MissingBadge field="psnr_db" />}
+                      </td>
+                      <td className="py-2.5 px-3 text-indigo-300">
+                        {typeof (evalData?.baselines?.[2]?.ssim ?? scorecard?.ssim) === 'number'
+                          ? (evalData?.baselines?.[2]?.ssim ?? scorecard?.ssim)
+                          : <MissingBadge field="ssim" />}
                       </td>
                       <td className="py-2.5 px-3 font-sans text-emerald-400 font-semibold">
-                        ✓ 100% Crisp & Legible
+                        Measured quality
                       </td>
                       <td className="py-2.5 px-3 text-zinc-400">
-                        {evalData?.baselines?.[2]?.latency_s ? `${evalData.baselines[2].latency_s}s` : '0.8s'}
+                        {typeof evalData?.baselines?.[2]?.latency_s === 'number' ? `${evalData.baselines[2].latency_s}s` : <MissingBadge field="latency_s" />}
                       </td>
                     </tr>
                   </tbody>

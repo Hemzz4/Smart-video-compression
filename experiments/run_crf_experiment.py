@@ -1823,13 +1823,13 @@ def run_experiment(
         if metrics["success"]:
             row["evaluated_frames"] = metrics["evaluated_frames"]
             row["psnr_avg_db"] = metrics["psnr_avg"]
-            row["psnr_y_db"] = metrics["psnr_y"] if metrics["psnr_y"] is not None else "N/A"
-            row["psnr_u_db"] = metrics["psnr_u"] if metrics["psnr_u"] is not None else "N/A"
-            row["psnr_v_db"] = metrics["psnr_v"] if metrics["psnr_v"] is not None else "N/A"
+            row["psnr_y_db"] = metrics["psnr_y"] if metrics["psnr_y"] is not None else "unavailable"
+            row["psnr_u_db"] = metrics["psnr_u"] if metrics["psnr_u"] is not None else "unavailable"
+            row["psnr_v_db"] = metrics["psnr_v"] if metrics["psnr_v"] is not None else "unavailable"
             row["ssim_all"] = metrics["ssim_all"]
-            row["ssim_y"] = metrics["ssim_y"] if metrics["ssim_y"] is not None else "N/A"
-            row["ssim_u"] = metrics["ssim_u"] if metrics["ssim_u"] is not None else "N/A"
-            row["ssim_v"] = metrics["ssim_v"] if metrics["ssim_v"] is not None else "N/A"
+            row["ssim_y"] = metrics["ssim_y"] if metrics["ssim_y"] is not None else "unavailable"
+            row["ssim_u"] = metrics["ssim_u"] if metrics["ssim_u"] is not None else "unavailable"
+            row["ssim_v"] = metrics["ssim_v"] if metrics["ssim_v"] is not None else "unavailable"
             row["temporal_sync_status"] = "PASSED"
             row["status"] = "SUCCESS"
             row["error_message"] = ""
@@ -1841,9 +1841,11 @@ def run_experiment(
             print(f"    [METRIC ERROR] {metrics['error']}")
 
         results_rows.append(row)
+        _repo_root = Path(__file__).resolve().parents[1]
+        _rel_out = os.path.relpath(out_filepath, _repo_root).replace("\\", "/") if str(Path(out_filepath).resolve()).startswith(str(_repo_root)) else os.path.basename(out_filepath)
         benchmark_records.append({
             "crf": crf,
-            "output_path": out_filepath,
+            "output_path": _rel_out,
             "output_size_bytes": row["output_size_bytes"],
             "artifact_exists": os.path.exists(out_filepath) and os.path.getsize(out_filepath) > 0,
             "compression_ratio": row["compression_ratio"],
@@ -1876,11 +1878,13 @@ def run_experiment(
 
     # 5. Append benchmark session to reproducibility manifest
     manifest_path = os.path.join(out_dir, "reproducibility_manifest.json")
+    _repo_root = Path(__file__).resolve().parents[1]
+    _rel_in = os.path.relpath(input_path, _repo_root).replace("\\", "/") if str(Path(input_path).resolve()).startswith(str(_repo_root)) else os.path.basename(input_path)
     session_entry = {
         "session_id": session_id,
         "session_type": "benchmark_sweep",
         "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
-        "video_path": input_path,
+        "video_path": _rel_in,
         "video_metadata": {
             "width": orig_meta["width"],
             "height": orig_meta["height"],

@@ -26,27 +26,27 @@ export default function ContentAnalysisWorkflow({
   const importantScenes = sceneAnalysis?.important_scenes || 0;
   const duration = metadata?.duration || 0;
 
-  // Real or synthesized metrics based on metadata
+  // Real measured metrics from metadata (never synthesized placeholders)
   const step1Data = workflowSteps.step_1_scene_change_detection || {
-    detected_count: totalScenes > 0 ? totalScenes : 4,
+    detected_count: totalScenes,
     status: totalScenes > 0 ? 'Completed' : (isLive ? 'Active' : 'Ready')
   };
 
   const periodicInterval = duration > 60 ? 6.0 : (duration > 20 ? 4.0 : 2.5);
   const step2Data = workflowSteps.step_2_periodic_sampling || {
     interval: periodicInterval,
-    sampled_count: totalScenes > 0 ? Math.max(totalScenes, Math.floor(duration / periodicInterval)) : 8,
+    sampled_count: totalScenes > 0 && duration > 0 ? Math.max(totalScenes, Math.floor(duration / periodicInterval)) : 0,
     status: totalScenes > 0 ? 'Completed' : (isLive ? 'Active' : 'Ready')
   };
 
   const step3Data = workflowSteps.step_3_ocr_transcription || {
-    ocr_status: 'Slide text & formulas extracted',
-    speech_status: 'Spoken lecture explanation mapped',
+    ocr_status: totalScenes > 0 ? 'Slide text & formulas checked' : 'Pending',
+    speech_status: totalScenes > 0 ? 'Spoken explanation checked' : 'Pending',
     status: totalScenes > 0 ? 'Completed' : (isLive ? 'Active' : 'Ready')
   };
 
   const step4Data = workflowSteps.step_4_importance_analysis || {
-    preservation_ratio: totalScenes > 0 ? `${importantScenes} / ${totalScenes} scenes prioritized` : 'Dynamic multimodal scoring',
+    preservation_ratio: totalScenes > 0 ? `${importantScenes} / ${totalScenes} scenes prioritized` : 'Awaiting analysis',
     status: totalScenes > 0 ? 'Completed' : (isLive ? 'Active' : 'Ready')
   };
 

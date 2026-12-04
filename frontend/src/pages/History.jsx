@@ -4,6 +4,7 @@ import { getJobs, deleteJob, retryJob } from '../services/api';
 import { RefreshCw, Trash2, Download, AlertCircle, PlayCircle, Loader2, Sparkles, ExternalLink } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import VideoScorecard from '../components/VideoScorecard';
+import { formatMB } from '../utils/format';
 
 export default function History() {
   const [jobs, setJobs] = useState([]);
@@ -59,8 +60,8 @@ export default function History() {
   };
 
   const formatSize = (bytes) => {
-    if (!bytes) return 'N/A';
-    return (bytes / (1024 * 1024)).toFixed(2) + ' MB';
+    if (bytes == null) return 'Missing: size_bytes';
+    return formatMB(bytes);
   };
 
   return (
@@ -118,7 +119,7 @@ export default function History() {
                       {job.status}
                     </span>
                     <span className="text-xs text-zinc-500 font-medium">
-                      {new Date(job.created_at).toLocaleString()}
+                      {new Date(job.created_at).toLocaleString('en-US')}
                     </span>
                   </div>
                   

@@ -71,18 +71,20 @@ async def chat_with_video(job_id: str, payload: ChatRequest):
                     message=payload.message,
                     video_metadata=job.metadata,
                     api_key=nvidia_key,
-                    model=payload.model or settings.nvidia_model or "meta/llama-3.2-90b-vision-instruct"
+                    model=payload.model or settings.nvidia_model
                 )
                 return {
                     "response": result["response"],
-                    "model": result.get("model", "meta/llama-3.2-90b-vision-instruct"),
+                    "model": result.get("model", settings.nvidia_model),
                     "provider": "nvidia"
                 }
             except Exception as nvidia_err:
                 logger.error(f"NVIDIA Chat API Error: {nvidia_err}", exc_info=True)
                 # If Gemini is configured, allow fallback with warning
                 if not settings.gemini_keys_list:
-                    raise HTTPException(status_code=500, detail=f"NVIDIA API Error: {str(nvidia_err)}")
+                    msg = str(nvidia_err)
+                    detail = msg if msg.startswith("NVIDIA API Error") else f"NVIDIA API Error: {msg}"
+                    raise HTTPException(status_code=500, detail=detail)
                 logger.info("Falling back to Gemini API...")
 
     # Fallback / Gemini provider

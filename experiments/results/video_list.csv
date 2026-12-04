@@ -1,0 +1,9 @@
+video_relpath,video_filename,width,height,fps,duration_s,frame_count,size_bytes,has_audio
+experiments/test_videos/01_lecture_intro_360p_5s.mp4,01_lecture_intro_360p_5s.mp4,640,360,30.0,5.0,150,133043,True
+experiments/test_videos/02_lecture_slides_360p_7s.mp4,02_lecture_slides_360p_7s.mp4,640,360,30.0,8.0,240,202163,True
+experiments/test_videos/03_portrait_motion_480x854_4s.mp4,03_portrait_motion_480x854_4s.mp4,480,854,29.97,6.01,180,2391434,False
+experiments/test_videos/04_portrait_detail_540x960_5s.mp4,04_portrait_detail_540x960_5s.mp4,540,960,29.97,4.5,135,4346810,False
+experiments/test_videos/05_landscape_4ksrc_854x480_4s.mp4,05_landscape_4ksrc_854x480_4s.mp4,854,480,30.0,6.5,195,2758905,False
+experiments/test_videos/06_landscape_hd_1280x720_3s.mp4,06_landscape_hd_1280x720_3s.mp4,1280,720,30.0,4.2,126,3193469,False
+experiments/test_videos/07_cinema_dialogue_720p_6s.mp4,07_cinema_dialogue_720p_6s.mp4,1280,720,29.97,4.84,144,1763758,True
+experiments/test_videos/08_cinema_action_480p_5s.mp4,08_cinema_action_480p_5s.mp4,854,480,29.97,6.04,180,1755675,True
