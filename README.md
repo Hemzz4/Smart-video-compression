@@ -52,7 +52,42 @@ The repository includes research benchmark scripts under `experiments/`:
   Performs controlled, repeatable video compression benchmarks using FFmpeg `libx264` across CRF values `[23, 29, 35, 41]`, computing exact per-frame PSNR & SSIM metrics via staged rawvideo reference decoding.
 
 - **JASPER Comparative Evaluation (`experiments/run_jasper_comparison.py`)**:
-  Performs rigorous comparative evaluation between standard Fixed-CRF baselines and JASPER's content-adaptive, dual-budget compression pipeline with packet-level accounting and reproducibility manifests.
+  Performs multi-video benchmarking comparing single-pass fixed CRF (`23, 26, 28, 30`), size-matched fractional fixed CRF, segmented fixed CRF (same segment boundaries, uniform CRF), JASPER-AW (`0.35, 0.55, 0.75` budget ratios), and ablation runs (`uniform_crf`, `no_tokens`, `no_floor`).
+
+### Reproducing the Evaluation
+
+1. **Install FFmpeg with `libvmaf` and `libx264` support**
+   - Verify with:
+     ```bash
+     ffmpeg -filters | grep libvmaf
+     ffmpeg -encoders | grep libx264
+     ```
+   - **Windows**: Download a full build (e.g., `gyan.dev` FFmpeg `full` release) that includes `libvmaf` and `libx264`, extract it, add `bin/` to `PATH`, or configure `FFMPEG_PATH` / `FFPROBE_PATH` in `.env`.
+   - **macOS (Homebrew)**: `brew install ffmpeg` (standard Homebrew builds include `--enable-libvmaf` and `--enable-libx264`).
+   - **Ubuntu/Debian**: Install a build compiled with `--enable-libvmaf --enable-libx264` (such as John Van Sickle static builds or building from source with `libvmaf-dev`).
+
+2. **Install pinned backend dependencies**
+   ```bash
+   cd backend
+   pip install -r requirements.txt
+   cd ..
+   ```
+
+3. **Run the multi-video benchmark**
+   ```bash
+   python experiments/run_jasper_comparison.py --videos-dir experiments/test_videos --repeats 3
+   ```
+   To test the single-budget Q&A + compression evaluator (`evaluate.py`):
+   ```bash
+   python experiments/evaluate.py --video-dir experiments/test_videos --budget-ratio 0.55 --token-budgets 200 800 2000
+   ```
+
+4. **Expected output files (`experiments/results/`)**
+   - `results.csv`: Per-`(video, method)` measurements (size, reduction %, ratio, video bitrate, PSNR, SSIM, VMAF at `n_subsample=1`, encode time mean/std across repeats, estimated vs. measured bytes, estimate error %, budget compliance, `execution_path`, `path_verified`, frame counts, PTS offset & drift, per-segment CRFs/tokens, and size-matched comparison deltas; zero blank/NaN cells).
+   - `summary.csv`: Per-method aggregate mean/std across videos, JASPER-AW win/tie/loss counts vs. size-matched Fixed CRF, BD-rate/BD-PSNR/BD-VMAF summaries, and excluded run counts.
+   - `excluded_runs.csv`: Explicit log of any failed/excluded `(video, method)` runs with failure reasons.
+   - `environment.json`: Captured hardware/software manifest (CPU, RAM GB, OS, FFmpeg, libx264, `libvmaf` model & subsample, preset, repeat count, and repo-relative exact commands).
+   - `video_list.csv`: Inventory of discovered test videos with repo-relative paths, resolutions, durations, FPS, audio presence, and file sizes.
 
 ---
 

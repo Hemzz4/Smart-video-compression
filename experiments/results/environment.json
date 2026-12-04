@@ -1,0 +1,55 @@
+{
+  "timestamp_utc": "2026-11-27T15:20:38.247108+00:00",
+  "cpu": "Intel64 Family 6 Model 186 Stepping 3, GenuineIntel",
+  "ram_gb": 7.65,
+  "os": "Windows-11-10.0.26300-SP0",
+  "python_version": "3.14.6",
+  "ffmpeg_version": "ffmpeg version 9.1-full_build-www.gyan.dev Copyright (c) 2000-2026 the FFmpeg developers",
+  "libx264_version": "x264 - core 165 r3223 0480cb0 - H.264/MPEG-4 AVC codec - Copyleft 2003-2025 - http://www.videolan.org/x264.html - options: cabac=1 ref=3 deblock=1:0:0 analyse=0x3:0x113 me=hex subme=7 psy=1 psy_rd=1.00:0.00 mixed_ref=1 me_range=16 chroma_me=1 trellis=1 8x8dct=1 cqm=0 deadzone=21,11 fast_pskip=1 chroma_qp_offset=-2 threads=1 lookahead_threads=1 sliced_threads=0 nr=0 decimate=1 interlaced=0 bluray_compat=0 constrained_intra=0 bframes=3 b_pyramid=2 b_adapt=1 b_bias=0 direct=1 weightb=1 open_gop=0 weightp=2 keyint=250 keyint_min=25 scenecut=40 intra_refresh=0 rc_lookahead=40 rc=crf mbtree=1 crf=23.0 qcomp=0.60 qpmin=0 qpmax=69 qpstep=4 ip_ratio=1.40 aq=1:1.00",
+  "libvmaf_model": "vmaf_v0.6.1",
+  "libvmaf_subsample": 1,
+  "preset": "faster",
+  "repeats": 3,
+  "videos_dir": "experiments/test_videos",
+  "video_count": 8,
+  "budget_ratios": [
+    0.35,
+    0.55,
+    0.75
+  ],
+  "fixed_crfs": [
+    23,
+    26,
+    28,
+    30
+  ],
+  "ablation_video_limit": 4,
+  "exact_commands": [
+    "experiments/run_jasper_comparison.py --videos-dir experiments/test_videos --repeats 3",
+    "ffmpeg -nostdin -y -i experiments/test_videos/01_lecture_intro_360p_5s.mp4 -c:v libx264 -crf 23 -preset faster -c:a aac -b:a 128k -pix_fmt yuv420p -movflags +faststart experiments/results/jasper_bench_xta4aqqz/v_00/fixed_crf_23_r0.mp4",
+    "ffmpeg -nostdin -y -i experiments/test_videos/01_lecture_intro_360p_5s.mp4 -c:v libx264 -crf 26 -preset faster -c:a aac -b:a 128k -pix_fmt yuv420p -movflags +faststart experiments/results/jasper_bench_xta4aqqz/v_00/fixed_crf_26_r0.mp4",
+    "ffmpeg -nostdin -y -i experiments/test_videos/01_lecture_intro_360p_5s.mp4 -c:v libx264 -crf 28 -preset faster -c:a aac -b:a 128k -pix_fmt yuv420p -movflags +faststart experiments/results/jasper_bench_xta4aqqz/v_00/fixed_crf_28_r0.mp4",
+    "ffmpeg -nostdin -y -i experiments/test_videos/01_lecture_intro_360p_5s.mp4 -c:v libx264 -crf 30 -preset faster -c:a aac -b:a 128k -pix_fmt yuv420p -movflags +faststart experiments/results/jasper_bench_xta4aqqz/v_00/fixed_crf_30_r0.mp4",
+    "ffmpeg -nostdin -y -i experiments/test_videos/01_lecture_intro_360p_5s.mp4 -vf trim=start=0.0:end=2.5,setpts=PTS-STARTPTS -c:v libx264 -crf 34 -preset faster -af atrim=start=0.0:end=2.5,asetpts=PTS-STARTPTS -c:a aac -b:a 128k -pix_fmt yuv420p -video_track_timescale 15360 experiments/results/jasper_bench_xta4aqqz/v_00/jasper_aw_0.35_r2/jasper_temp_segments/seg_1_crf34.mp4",
+    "ffmpeg -nostdin -y -i experiments/test_videos/01_lecture_intro_360p_5s.mp4 -vf trim=start=2.5,setpts=PTS-STARTPTS -c:v libx264 -crf 34 -preset faster -af atrim=start=2.5,asetpts=PTS-STARTPTS -c:a aac -b:a 128k -pix_fmt yuv420p -video_track_timescale 15360 experiments/results/jasper_bench_xta4aqqz/v_00/jasper_aw_0.35_r2/jasper_temp_segments/seg_2_crf34.mp4",
+    "ffmpeg -nostdin -y -i experiments/test_videos/01_lecture_intro_360p_5s.mp4 -vf trim=start=0.0:end=2.5,setpts=PTS-STARTPTS -c:v libx264 -crf 34 -preset faster -af atrim=start=0.0:end=2.5,asetpts=PTS-STARTPTS -c:a aac -b:a 128k -pix_fmt yuv420p -video_track_timescale 15360 experiments/results/jasper_bench_xta4aqqz/v_00/jasper_aw_0.55_r2/jasper_temp_segments/seg_1_crf34.mp4",
+    "ffmpeg -nostdin -y -i experiments/test_videos/01_lecture_intro_360p_5s.mp4 -vf trim=start=2.5,setpts=PTS-STARTPTS -c:v libx264 -crf 34 -preset faster -af atrim=start=2.5,asetpts=PTS-STARTPTS -c:a aac -b:a 128k -pix_fmt yuv420p -video_track_timescale 15360 experiments/results/jasper_bench_xta4aqqz/v_00/jasper_aw_0.55_r2/jasper_temp_segments/seg_2_crf34.mp4",
+    "ffmpeg -nostdin -y -i experiments/test_videos/01_lecture_intro_360p_5s.mp4 -vf trim=start=0.0:end=2.5,setpts=PTS-STARTPTS -c:v libx264 -crf 34 -preset faster -af atrim=start=0.0:end=2.5,asetpts=PTS-STARTPTS -c:a aac -b:a 128k -pix_fmt yuv420p -video_track_timescale 15360 experiments/results/jasper_bench_xta4aqqz/v_00/jasper_aw_0.75_r2/jasper_temp_segments/seg_1_crf34.mp4",
+    "ffmpeg -nostdin -y -i experiments/test_videos/01_lecture_intro_360p_5s.mp4 -vf trim=start=2.5,setpts=PTS-STARTPTS -c:v libx264 -crf 34 -preset faster -af atrim=start=2.5,asetpts=PTS-STARTPTS -c:a aac -b:a 128k -pix_fmt yuv420p -video_track_timescale 15360 experiments/results/jasper_bench_xta4aqqz/v_00/jasper_aw_0.75_r2/jasper_temp_segments/seg_2_crf34.mp4",
+    "ffmpeg -nostdin -y -i experiments/test_videos/02_lecture_slides_360p_7s.mp4 -c:v libx264 -crf 23 -preset faster -c:a aac -b:a 128k -pix_fmt yuv420p -movflags +faststart experiments/results/jasper_bench_xta4aqqz/v_01/fixed_crf_23_r0.mp4",
+    "ffmpeg -nostdin -y -i experiments/test_videos/02_lecture_slides_360p_7s.mp4 -vf trim=start=0.0:end=4.0,setpts=PTS-STARTPTS -c:v libx264 -crf 34 -preset faster -af atrim=start=0.0:end=4.0,asetpts=PTS-STARTPTS -c:a aac -b:a 128k -pix_fmt yuv420p -video_track_timescale 15360 experiments/results/jasper_bench_xta4aqqz/v_01/jasper_aw_0.35_r2/jasper_temp_segments/seg_1_crf34.mp4",
+    "ffmpeg -nostdin -y -i experiments/test_videos/02_lecture_slides_360p_7s.mp4 -vf trim=start=4.0,setpts=PTS-STARTPTS -c:v libx264 -crf 34 -preset faster -af atrim=start=4.0,asetpts=PTS-STARTPTS -c:a aac -b:a 128k -pix_fmt yuv420p -video_track_timescale 15360 experiments/results/jasper_bench_xta4aqqz/v_01/jasper_aw_0.35_r2/jasper_temp_segments/seg_2_crf34.mp4",
+    "ffmpeg -nostdin -y -i experiments/test_videos/02_lecture_slides_360p_7s.mp4 -vf trim=start=0.0:end=4.0,setpts=PTS-STARTPTS -c:v libx264 -crf 34 -preset faster -af atrim=start=0.0:end=4.0,asetpts=PTS-STARTPTS -c:a aac -b:a 128k -pix_fmt yuv420p -video_track_timescale 15360 experiments/results/jasper_bench_xta4aqqz/v_01/jasper_aw_0.55_r2/jasper_temp_segments/seg_1_crf34.mp4",
+    "ffmpeg -nostdin -y -i experiments/test_videos/02_lecture_slides_360p_7s.mp4 -vf trim=start=4.0,setpts=PTS-STARTPTS -c:v libx264 -crf 34 -preset faster -af atrim=start=4.0,asetpts=PTS-STARTPTS -c:a aac -b:a 128k -pix_fmt yuv420p -video_track_timescale 15360 experiments/results/jasper_bench_xta4aqqz/v_01/jasper_aw_0.55_r2/jasper_temp_segments/seg_2_crf34.mp4",
+    "ffmpeg -nostdin -y -i experiments/test_videos/02_lecture_slides_360p_7s.mp4 -vf trim=start=0.0:end=4.0,setpts=PTS-STARTPTS -c:v libx264 -crf 34 -preset faster -af atrim=start=0.0:end=4.0,asetpts=PTS-STARTPTS -c:a aac -b:a 128k -pix_fmt yuv420p -video_track_timescale 15360 experiments/results/jasper_bench_xta4aqqz/v_01/jasper_aw_0.75_r2/jasper_temp_segments/seg_1_crf34.mp4",
+    "ffmpeg -nostdin -y -i experiments/test_videos/02_lecture_slides_360p_7s.mp4 -vf trim=start=4.0,setpts=PTS-STARTPTS -c:v libx264 -crf 34 -preset faster -af atrim=start=4.0,asetpts=PTS-STARTPTS -c:a aac -b:a 128k -pix_fmt yuv420p -video_track_timescale 15360 experiments/results/jasper_bench_xta4aqqz/v_01/jasper_aw_0.75_r2/jasper_temp_segments/seg_2_crf34.mp4",
+    "ffmpeg -nostdin -y -i experiments/test_videos/03_portrait_motion_480x854_4s.mp4 -vf trim=start=0.0:end=4.0,setpts=PTS-STARTPTS -c:v libx264 -crf 26 -preset faster -an -pix_fmt yuv420p -video_track_timescale 30000 experiments/results/jasper_bench_xta4aqqz/v_02/jasper_aw_0.35_r2/jasper_temp_segments/seg_1_crf26.mp4",
+    "ffmpeg -nostdin -y -i experiments/test_videos/03_portrait_motion_480x854_4s.mp4 -vf trim=start=4.0,setpts=PTS-STARTPTS -c:v libx264 -crf 26 -preset faster -an -pix_fmt yuv420p -video_track_timescale 30000 experiments/results/jasper_bench_xta4aqqz/v_02/jasper_aw_0.35_r2/jasper_temp_segments/seg_2_crf26.mp4"
+  ],
+  "outputs": {
+    "results_csv": "experiments/results/results.csv",
+    "summary_csv": "experiments/results/summary.csv",
+    "excluded_runs_csv": "experiments/results/excluded_runs.csv",
+    "video_list_csv": "experiments/results/video_list.csv"
+  }
+}

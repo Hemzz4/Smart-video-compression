@@ -32,6 +32,8 @@ async def run_ffmpeg_scene_detect(filepath: str) -> List[float]:
         )
 
     result = await asyncio.to_thread(_exec)
+    if result.returncode != 0:
+        logger.warning(f"FFmpeg scene detect failed (exit {result.returncode}): {(result.stderr or '').strip()[-200:]}")
     scene_times = []
     for line in result.stderr.split('\n'):
         if 'Parsed_showinfo_' in line and 'pts_time:' in line:
@@ -80,10 +82,18 @@ def merge_and_build_boundaries(
     return boundaries
 
 
-async def extract_audio_and_transcribe(filepath: str, job_dir: str, duration: float) -> Dict[str, Any]:
+async def extract_audio_and_transcribe(filepath: str, job_dir: str, duration: float, has_audio_stream: Optional[bool] = None) -> Dict[str, Any]:
     """
     Step 3 (Audio): Extract audio track and inspect spoken explanation changes.
     """
+    if has_audio_stream is False:
+        return {
+            "audio_extracted": False,
+            "speech_detected": False,
+            "summary": "Video has no audio stream (silent visual clip).",
+            "speaker_change_points": []
+        }
+
     audio_path = os.path.join(job_dir, "extracted_audio.mp3")
     cmd = [
         settings.ffmpeg_path, "-y", "-i", filepath,
@@ -91,14 +101,18 @@ async def extract_audio_and_transcribe(filepath: str, job_dir: str, duration: fl
         "-t", str(min(300, duration)), # up to 5 min for speed
         audio_path
     ]
-    await asyncio.to_thread(subprocess.run, cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    audio_res = await asyncio.to_thread(
+        subprocess.run, cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False
+    )
+    if audio_res.returncode != 0:
+        logger.info(f"Audio extraction returned exit {audio_res.returncode} (video may be silent).")
 
-    has_audio = os.path.exists(audio_path) and os.path.getsize(audio_path) > 1000
+    has_audio = audio_res.returncode == 0 and os.path.exists(audio_path) and os.path.getsize(audio_path) > 1000
 
     speech_info = {
         "audio_extracted": has_audio,
-        "speech_detected": True,
-        "summary": "Spoken dialogue and lecture narration detected across the timeline.",
+        "speech_detected": has_audio,
+        "summary": "Spoken dialogue and lecture narration detected across the timeline." if has_audio else "No spoken audio track detected.",
         "speaker_change_points": []
     }
 
@@ -110,8 +124,10 @@ async def extract_audio_and_transcribe(filepath: str, job_dir: str, duration: fl
             "-f", "null", "-"
         ]
         silence_res = await asyncio.to_thread(
-            subprocess.run, silence_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+            subprocess.run, silence_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False
         )
+        if silence_res.returncode != 0:
+            logger.warning(f"Silencedetect returned exit {silence_res.returncode}: {(silence_res.stderr or '').strip()[-200:]}")
         silence_ends = []
         for line in silence_res.stderr.split("\n"):
             if "silence_end:" in line:
@@ -223,9 +239,13 @@ async def analyze_scenes(job_id: str, filepath: str):
                 settings.ffmpeg_path, "-y", "-ss", str(midpoint), "-i", filepath,
                 "-vframes", "1", "-q:v", "2", frame_path
             ]
-            await asyncio.to_thread(subprocess.run, extract_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            frame_res = await asyncio.to_thread(
+                subprocess.run, extract_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False
+            )
+            if frame_res.returncode != 0:
+                logger.warning(f"Scene frame extraction failed at {midpoint}s (exit {frame_res.returncode}).")
 
-            size_bytes = os.path.getsize(frame_path) if os.path.exists(frame_path) else 0
+            size_bytes = os.path.getsize(frame_path) if (frame_res.returncode == 0 and os.path.exists(frame_path)) else 0
             if size_bytes > max_size:
                 max_size = size_bytes
 
@@ -241,7 +261,8 @@ async def analyze_scenes(job_id: str, filepath: str):
             })
 
         # Run OCR extraction & speech transcription analysis
-        speech_results = await extract_audio_and_transcribe(filepath, job_dir, video_duration)
+        has_audio_stream = bool(job and job.metadata and job.metadata.get("audio_codec") and job.metadata.get("audio_codec") != "none") if (job and job.metadata and "audio_codec" in job.metadata) else None
+        speech_results = await extract_audio_and_transcribe(filepath, job_dir, video_duration, has_audio_stream=has_audio_stream)
         ocr_results = await extract_ocr_and_visual_context(extracted_frame_paths)
 
         manager.update_job(

@@ -195,6 +195,8 @@ async def process_ai_optimization(job_id: str, filepath: str):
                 chosen_image = montage_image if (montage_image and os.path.exists(montage_image)) else (frames[0] if os.path.exists(frames[0]) else None)
 
                 if chosen_image:
+                    from .nvidia_video_ai import resolve_vision_model
+                    resolved_model = resolve_vision_model(settings.nvidia_model)
                     url = f"{settings.nvidia_base_url.rstrip('/')}/chat/completions"
                     headers = {
                         "Authorization": f"Bearer {nvidia_key}",
@@ -208,15 +210,17 @@ async def process_ai_optimization(job_id: str, filepath: str):
                         }
                     ]
                     payload = {
-                        "model": settings.nvidia_model or "meta/llama-3.2-11b-vision-instruct",
+                        "model": resolved_model,
                         "messages": [{"role": "user", "content": user_content}],
                         "max_tokens": 1024,
-                        "temperature": 0.2
+                        "temperature": 0.2,
+                        "chat_template_kwargs": {"enable_thinking": False},
                     }
                     async with httpx.AsyncClient(timeout=45.0) as client:
                         resp = await client.post(url, headers=headers, json=payload)
                         if resp.status_code == 200:
-                            response_text = resp.json()["choices"][0]["message"]["content"]
+                            msg_obj = resp.json()["choices"][0]["message"]
+                            response_text = msg_obj.get("content") or msg_obj.get("reasoning_content") or ""
                             logger.info("Successfully analyzed video topics with NVIDIA Vision!")
                         else:
                             logger.warning(f"NVIDIA Vision HTTP {resp.status_code}: {resp.text}")
@@ -336,8 +340,20 @@ async def process_ai_optimization(job_id: str, filepath: str):
                     "key_concepts": []
                 })
 
-        # Deterministic fallback topic segmentation if AI did not return topics
-        if not normalized_topics:
+        # Deterministic fallback topic segmentation ONLY when video appears to be lecture/educational content
+        has_audio_track = bool(metadata.get("audio_codec") and metadata.get("audio_codec") != "none")
+        ctx_cfg = metadata.get("context_compression") or {}
+        ctx_cat = str(ctx_cfg.get("category") or "").lower()
+        speech_detected = bool((scene_analysis.get("workflow_steps", {}).get("step_3_ocr_transcription") or {}).get("speech_detected"))
+        is_lecture_content = bool(
+            parsed_topics
+            or yt_chapters
+            or has_audio_track
+            or speech_detected
+            or any(k in ctx_cat for k in ("lecture", "slide", "code", "tutorial", "education"))
+        )
+
+        if not normalized_topics and is_lecture_content:
             if duration <= 60.0:
                 splits = [(0.0, duration, "Complete Topic / Lecture Walkthrough", "Full educational presentation and concepts.")]
             elif duration <= 180.0:
@@ -366,7 +382,8 @@ async def process_ai_optimization(job_id: str, filepath: str):
                     "end_formatted": format_seconds(et),
                     "duration_formatted": format_human_duration(et - st),
                     "summary": desc,
-                    "key_concepts": []
+                    "key_concepts": [],
+                    "is_fallback": True,
                 })
 
         # Apply expert settings overrides if specified
@@ -395,13 +412,20 @@ async def process_ai_optimization(job_id: str, filepath: str):
 
         new_metadata = metadata.copy()
         new_metadata["topics"] = normalized_topics
+        new_metadata["is_lecture_content"] = is_lecture_content
         new_metadata["optimization_plan"] = global_strategy
 
+        topic_word = "topic" if len(normalized_topics) == 1 else "topics"
+        done_msg = (
+            f"Detected {len(normalized_topics)} lecture {topic_word}. Ready for compression."
+            if normalized_topics
+            else "Compression optimization plan ready."
+        )
         manager.update_job(
             job_id,
             stage_number=4,
             progress=100,
-            message=f"Detected {len(normalized_topics)} lecture topic segments. Ready for compression.",
+            message=done_msg,
             metadata=new_metadata
         )
 

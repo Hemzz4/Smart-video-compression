@@ -1,28 +1,34 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { useSearchParams, useNavigate, Link } from 'react-router-dom';
 import { motion, AnimatePresence } from 'framer-motion';
-import { 
-  Upload, Sparkles, Send, Bot, User, Loader2, Video as VideoIcon, 
+import {
+  Upload, Sparkles, Send, Bot, User, Loader2, Video as VideoIcon,
   Key, CheckCircle2, AlertTriangle, ExternalLink, RefreshCw, Copy, Check,
   Clock, Shield, Cpu, Play, ChevronRight, HelpCircle, Layers, ArrowLeft
 } from 'lucide-react';
-import { 
-  uploadQAVideo, importQAVideoFromUrl, askVideoQA, 
-  getQAConfig, saveQANvidiaKey, getQASessions, getJobs, getQASessionDetails 
+import {
+  uploadQAVideo, importQAVideoFromUrl, askVideoQA,
+  getQAConfig, saveQANvidiaKey, getQASessions, getJobs, getQASessionDetails
 } from '../services/api';
 
 const NVIDIA_MODELS = [
   {
-    id: "meta/llama-3.2-11b-vision-instruct",
-    name: "Llama 3.2 11B Vision",
-    badge: "Recommended (Fast)",
-    description: "Low-latency multimodal perception, fast turnaround, ideal for video analysis."
+    id: "nvidia/nemotron-3.5-super-vl-120b-a12b",
+    name: "Nemotron 3.5 Super VL 120B",
+    badge: "Flagship Vision",
+    description: "Deep visual & educational reasoning over multi-frame montages."
   },
   {
-    id: "meta/llama-3.2-90b-vision-instruct",
-    name: "Llama 3.2 90B Vision",
-    badge: "90B Flagship",
-    description: "Deep visual reasoning for complex queries (may experience longer queue times on NVIDIA NIM)."
+    id: "nvidia/nemotron-3.5-bolt-e4b",
+    name: "Nemotron 3.5 Bolt E4B",
+    badge: "Recommended (Fast)",
+    description: "Low-latency multimodal perception, fast turnaround for video Q&A."
+  },
+  {
+    id: "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+    name: "Nemotron 3 Nano Omni 30B",
+    badge: "Balanced Omni",
+    description: "Multimodal reasoning model balanced for visual and technical queries."
   }
 ];
 
@@ -50,7 +56,7 @@ export default function VideoQAStudio() {
   const [copiedId, setCopiedId] = useState(null);
 
   // Model & Key state
-  const [selectedModel, setSelectedModel] = useState('meta/llama-3.2-11b-vision-instruct');
+  const [selectedModel, setSelectedModel] = useState('nvidia/nemotron-3.5-super-vl-120b-a12b');
   const [apiKey, setApiKey] = useState(() => localStorage.getItem('nvidia_api_key') || '');
   const [serverHasKey, setServerHasKey] = useState(false);
   const [maskedServerKey, setMaskedServerKey] = useState('');
@@ -272,13 +278,13 @@ export default function VideoQAStudio() {
       ]);
     } catch (err) {
       const errMsg = err.response?.data?.detail || err.message || "Failed to get a response from NVIDIA API.";
-      const isTimeoutOrLoad = errMsg.toLowerCase().includes("took too long") || 
-                              errMsg.toLowerCase().includes("high load") || 
-                              errMsg.toLowerCase().includes("timed out") ||
-                              errMsg.toLowerCase().includes("timeout") ||
-                              errMsg.toLowerCase().includes("504") ||
-                              errMsg.toLowerCase().includes("503");
-      const canRetryWith11B = modelToUse.includes('90b') && isTimeoutOrLoad;
+      const isTimeoutOrLoad = errMsg.toLowerCase().includes("took too long") ||
+        errMsg.toLowerCase().includes("high load") ||
+        errMsg.toLowerCase().includes("timed out") ||
+        errMsg.toLowerCase().includes("timeout") ||
+        errMsg.toLowerCase().includes("504") ||
+        errMsg.toLowerCase().includes("503");
+      const canRetryWith11B = (modelToUse.includes('120b') || modelToUse.includes('90b')) && isTimeoutOrLoad;
 
       setMessages(prev => [
         ...prev,
@@ -329,7 +335,7 @@ export default function VideoQAStudio() {
   const seekToTimestamp = (seconds) => {
     if (videoRef.current) {
       videoRef.current.currentTime = seconds;
-      videoRef.current.play().catch(() => {});
+      videoRef.current.play().catch(() => { });
     }
   };
 
@@ -381,11 +387,10 @@ export default function VideoQAStudio() {
           {/* API Key Status / Button */}
           <button
             onClick={() => setIsKeyModalOpen(true)}
-            className={`px-3.5 py-2.5 rounded-xl text-xs sm:text-sm font-semibold flex items-center gap-2 transition-all border ${
-              serverHasKey || apiKey
+            className={`px-3.5 py-2.5 rounded-xl text-xs sm:text-sm font-semibold flex items-center gap-2 transition-all border ${serverHasKey || apiKey
                 ? 'bg-zinc-900 border-emerald-500/30 text-emerald-300 hover:border-emerald-400/60 shadow-[0_0_12px_rgba(16,185,129,0.1)]'
                 : 'bg-amber-950/40 border-amber-500/40 text-amber-300 hover:border-amber-400 animate-pulse'
-            }`}
+              }`}
           >
             <Key className="w-4 h-4" />
             <span>{serverHasKey || apiKey ? 'NVIDIA Key Configured' : 'Configure NVIDIA Key'}</span>
@@ -599,7 +604,7 @@ export default function VideoQAStudio() {
                   <h3 className="font-bold text-sm text-zinc-100 flex items-center gap-2">
                     NVIDIA Video Analyst
                     <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-400 border border-emerald-500/30">
-                      {selectedModel.includes('90b') ? '90B Model' : '11B Model'}
+                      {selectedModel.includes('120b') ? '120B Super VL' : selectedModel.includes('omni') ? '30B Omni' : 'Bolt Fast VL'}
                     </span>
                   </h3>
                   <p className="text-xs text-zinc-500 truncate max-w-xs">{session.filename}</p>
@@ -624,37 +629,35 @@ export default function VideoQAStudio() {
                     animate={{ opacity: 1, y: 0, scale: 1 }}
                     className={`flex gap-3 ${msg.role === 'user' ? 'flex-row-reverse' : 'flex-row'}`}
                   >
-                    <div className={`w-8 h-8 rounded-full flex items-center justify-center shrink-0 ${
-                      msg.role === 'user' 
-                        ? 'bg-indigo-500/20 text-indigo-400 border border-indigo-500/30' 
+                    <div className={`w-8 h-8 rounded-full flex items-center justify-center shrink-0 ${msg.role === 'user'
+                        ? 'bg-indigo-500/20 text-indigo-400 border border-indigo-500/30'
                         : 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30'
-                    }`}>
+                      }`}>
                       {msg.role === 'user' ? <User className="w-4 h-4" /> : <Bot className="w-4 h-4" />}
                     </div>
 
-                    <div className={`max-w-[85%] rounded-2xl p-4 text-sm leading-relaxed relative group ${
-                      msg.role === 'user'
+                    <div className={`max-w-[85%] rounded-2xl p-4 text-sm leading-relaxed relative group ${msg.role === 'user'
                         ? 'bg-indigo-600/20 text-indigo-100 rounded-tr-sm border border-indigo-500/30'
                         : msg.isError
-                        ? 'bg-red-950/40 text-red-200 rounded-tl-sm border border-red-500/40'
-                        : 'bg-zinc-900/90 text-zinc-200 rounded-tl-sm border border-white/10 shadow-lg'
-                    }`}>
+                          ? 'bg-red-950/40 text-red-200 rounded-tl-sm border border-red-500/40'
+                          : 'bg-zinc-900/90 text-zinc-200 rounded-tl-sm border border-white/10 shadow-lg'
+                      }`}>
                       <div className="whitespace-pre-wrap">{msg.content}</div>
 
                       {msg.canRetryWith11B && (
                         <div className="mt-3 pt-3 border-t border-red-500/20 flex flex-wrap items-center gap-2">
                           <button
                             onClick={() => {
-                              setSelectedModel('meta/llama-3.2-11b-vision-instruct');
-                              handleSendMessage(msg.retryQuery, 'meta/llama-3.2-11b-vision-instruct');
+                              setSelectedModel('nvidia/nemotron-3.5-bolt-e4b');
+                              handleSendMessage(msg.retryQuery, 'nvidia/nemotron-3.5-bolt-e4b');
                             }}
                             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-zinc-950 text-xs font-bold transition-all shadow-md active:scale-95 cursor-pointer"
                           >
                             <Sparkles className="w-3.5 h-3.5" />
-                            Retry with Fast 11B Model
+                            Retry with Fast Bolt Model
                           </button>
                           <span className="text-[11px] text-zinc-400">
-                            (11B model has lower queue latency on NVIDIA NIM)
+                            (Bolt E4B has lower queue latency on NVIDIA NIM)
                           </span>
                         </div>
                       )}
@@ -682,9 +685,11 @@ export default function VideoQAStudio() {
                   <div className="bg-zinc-900/90 rounded-2xl rounded-tl-sm p-4 border border-white/10 flex items-center gap-3">
                     <Loader2 className="w-4 h-4 animate-spin text-emerald-400" />
                     <span className="text-xs text-zinc-400 font-medium">
-                      {selectedModel.includes('90b')
-                        ? "NVIDIA 90B Vision is reasoning over video frames (deep inspection)..."
-                        : "NVIDIA 11B Vision is analyzing video frames..."}
+                      {selectedModel.includes('120b')
+                        ? "Nemotron 3.5 Super VL 120B is reasoning over video frames..."
+                        : selectedModel.includes('omni')
+                          ? "Nemotron 3 Nano Omni 30B is analyzing video frames..."
+                          : "Nemotron 3.5 Bolt E4B is analyzing video frames..."}
                     </span>
                   </div>
                 </motion.div>
@@ -712,11 +717,11 @@ export default function VideoQAStudio() {
 
             {/* Input Bar */}
             <div className="p-4 bg-zinc-950/90 border-t border-white/10 backdrop-blur-xl shrink-0">
-              <form 
+              <form
                 onSubmit={(e) => {
                   e.preventDefault();
                   handleSendMessage();
-                }} 
+                }}
                 className="relative flex items-center"
               >
                 <input

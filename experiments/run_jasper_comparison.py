@@ -87,9 +87,22 @@ from experiments.run_crf_experiment import (
 )
 
 # Import production JASPER modules without modifying any production code
+from backend.app.config import settings
 from backend.app.services.jasper_analyzer import analyze_video_jasper
 from backend.app.services.jasper_optimizer import JasperOptimizer, SegmentCandidate
-from backend.app.services.jasper_compression import compress_video_jasper
+from backend.app.services.jasper_compression import (
+    calibrate_jasper_segments,
+    compress_video_jasper,
+    compute_psnr_ssim,
+    compute_vmaf,
+)
+from backend.app.utils.ffmpeg import (
+    compute_bitrate_kbps,
+    extract_metadata,
+    get_encoder_environment,
+    probe_format_info,
+    probe_stream_path_metrics,
+)
 
 
 # Default Primary Overlapping CRF grid (CRF 20 to 34 matches JASPER's allowable choice set)
@@ -1665,11 +1678,1090 @@ def run_benchmark_for_clip(
     return results
 
 
+RESULTS_CSV_FIELDS: List[str] = [
+    "video_relpath",
+    "video_filename",
+    "status",
+    "exclude_reason",
+    "width",
+    "height",
+    "fps",
+    "duration_s",
+    "has_audio",
+    "method",
+    "crf_or_summary",
+    "note",
+    "budget_ratio",
+    "budget_bytes",
+    "original_size_bytes",
+    "size_bytes",
+    "size_reduction_pct",
+    "compression_ratio",
+    "video_bitrate_kbps",
+    "psnr_db",
+    "psnr_capped",
+    "ssim",
+    "vmaf",
+    "vmaf_model",
+    "vmaf_subsample",
+    "encode_time_sec_mean",
+    "encode_time_sec_std",
+    "repeats",
+    "estimated_bytes",
+    "measured_bytes",
+    "estimate_error_pct",
+    "budget_met",
+    "execution_path",
+    "path_verified",
+    "frame_count_orig",
+    "frame_count_comp",
+    "frame_count_match",
+    "pts_offset_sec",
+    "pts_drift_sec",
+    "fallback_used",
+    "fallback_reason",
+    "per_segment_crfs",
+    "per_segment_tokens",
+    "matched_fixed_method",
+    "matched_fixed_crf",
+    "matched_size_diff_pct",
+    "delta_psnr_db",
+    "delta_ssim",
+    "delta_vmaf",
+]
+
+EXCLUDED_CSV_FIELDS: List[str] = [
+    "video_relpath",
+    "video_filename",
+    "method",
+    "budget_ratio",
+    "budget_bytes",
+    "exclude_reason",
+    "timestamp_utc",
+]
+
+VIDEO_LIST_CSV_FIELDS: List[str] = [
+    "video_relpath",
+    "video_filename",
+    "width",
+    "height",
+    "fps",
+    "duration_s",
+    "frame_count",
+    "size_bytes",
+    "has_audio",
+]
+
+SUMMARY_CSV_FIELDS: List[str] = [
+    "summary_type",
+    "method",
+    "videos_evaluated",
+    "runs_ok",
+    "runs_excluded",
+    "size_bytes_mean",
+    "size_bytes_std",
+    "psnr_db_mean",
+    "psnr_db_std",
+    "ssim_mean",
+    "ssim_std",
+    "vmaf_mean",
+    "vmaf_std",
+    "encode_time_sec_mean",
+    "encode_time_sec_std",
+    "budget_met_count",
+    "jasper_wins_psnr",
+    "jasper_ties_psnr",
+    "jasper_loses_psnr",
+    "jasper_wins_ssim",
+    "jasper_ties_ssim",
+    "jasper_loses_ssim",
+    "jasper_wins_vmaf",
+    "jasper_ties_vmaf",
+    "jasper_loses_vmaf",
+    "bd_psnr_db",
+    "bd_vmaf",
+    "bd_rate_psnr_pct",
+    "notes",
+]
+
+
+def _repo_relpath(path: str) -> str:
+    try:
+        abs_p = os.path.abspath(path)
+        rel = os.path.relpath(abs_p, str(PROJECT_ROOT))
+        if not rel.startswith(".."):
+            return rel.replace("\\", "/")
+    except Exception:
+        pass
+    return os.path.basename(str(path))
+
+
+def _sanitize_cmd_for_repo(parts: Union[List[str], str]) -> str:
+    root_fwd = str(PROJECT_ROOT).replace("\\", "/")
+    root_bk = str(PROJECT_ROOT).replace("/", "\\")
+    if isinstance(parts, str):
+        raw = parts
+    else:
+        raw = " ".join(str(p) for p in parts)
+    cleaned = raw.replace(root_bk + "\\", "").replace(root_fwd + "/", "")
+    cleaned = cleaned.replace(root_bk, ".").replace(root_fwd, ".")
+    return cleaned.replace("\\", "/")
+
+
+def _get_ram_gb() -> float:
+    try:
+        if os.name == "nt":
+            import ctypes
+
+            class _MemStat(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("sullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            stat = _MemStat()
+            stat.dwLength = ctypes.sizeof(_MemStat)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+                return round(stat.ullTotalPhys / (1024 ** 3), 2)
+        elif os.path.exists("/proc/meminfo"):
+            with open("/proc/meminfo", encoding="utf-8") as f:
+                for line in f:
+                    if line.startswith("MemTotal:"):
+                        kb = int(line.split()[1])
+                        return round(kb / (1024 ** 2), 2)
+    except Exception:
+        pass
+    return 0.0
+
+
+def _mean_std(vals: List[float]) -> Tuple[float, float]:
+    import statistics
+
+    if not vals:
+        return 0.0, 0.0
+    m = sum(vals) / len(vals)
+    s = statistics.stdev(vals) if len(vals) >= 2 else 0.0
+    return round(m, 4), round(s, 4)
+
+
+def _piecewise_bd_metrics(
+    points_a: List[Tuple[float, float]],
+    points_b: List[Tuple[float, float]],
+) -> Tuple[float, float, str]:
+    """
+    Computes piecewise-linear log-rate BD-Quality (metric_A - metric_B) and
+    BD-Rate % ((rate_A - rate_B)/rate_B * 100, negative = bitrate savings) over the
+    overlapping range when >= 2 positive rate points exist for each curve.
+    """
+    pts_a = sorted([(math.log10(r), q) for r, q in points_a if r > 0 and math.isfinite(q)])
+    pts_b = sorted([(math.log10(r), q) for r, q in points_b if r > 0 and math.isfinite(q)])
+    if len(pts_a) < 2 or len(pts_b) < 2:
+        return 0.0, 0.0, "insufficient_points"
+
+    lo_r = max(pts_a[0][0], pts_b[0][0])
+    hi_r = min(pts_a[-1][0], pts_b[-1][0])
+    if hi_r <= lo_r + 1e-6:
+        return 0.0, 0.0, "no_rate_overlap"
+
+    def _interp_x(pts: List[Tuple[float, float]], x: float) -> float:
+        for i in range(len(pts) - 1):
+            x0, y0 = pts[i]
+            x1, y1 = pts[i + 1]
+            if x0 <= x <= x1:
+                if abs(x1 - x0) <= 1e-12:
+                    return 0.5 * (y0 + y1)
+                return y0 + (y1 - y0) * ((x - x0) / (x1 - x0))
+        return pts[-1][1]
+
+    steps = 100
+    step_dx = (hi_r - lo_r) / steps
+    area_diff = 0.0
+    for i in range(steps + 1):
+        w = 0.5 if (i == 0 or i == steps) else 1.0
+        xr = lo_r + i * step_dx
+        area_diff += w * (_interp_x(pts_a, xr) - _interp_x(pts_b, xr))
+    bd_qual = round((area_diff * step_dx) / (hi_r - lo_r), 3)
+
+    qa_by_q = sorted([(q, lr) for lr, q in pts_a])
+    qb_by_q = sorted([(q, lr) for lr, q in pts_b])
+    lo_q = max(qa_by_q[0][0], qb_by_q[0][0])
+    hi_q = min(qa_by_q[-1][0], qb_by_q[-1][0])
+    bd_rate = 0.0
+    note = "computed"
+    if hi_q > lo_q + 1e-6:
+        step_dq = (hi_q - lo_q) / steps
+        rate_diff = 0.0
+        for i in range(steps + 1):
+            w = 0.5 if (i == 0 or i == steps) else 1.0
+            yq = lo_q + i * step_dq
+            rate_diff += w * (_interp_x(qa_by_q, yq) - _interp_x(qb_by_q, yq))
+        avg_log_diff = (rate_diff * step_dq) / (hi_q - lo_q)
+        bd_rate = round((math.pow(10.0, avg_log_diff) - 1.0) * 100.0, 2)
+    else:
+        note = "bd_qual_only_no_quality_overlap"
+    return bd_qual, bd_rate, note
+
+
+def _run_single_pass_ffmpeg(
+    input_path: str,
+    output_path: str,
+    crf_val: float,
+    has_audio: bool,
+    preset: str = "faster",
+    ffmpeg_bin: str = "ffmpeg",
+) -> Tuple[float, List[str]]:
+    crf_str = str(int(crf_val)) if float(crf_val).is_integer() else f"{float(crf_val):.2f}".rstrip("0").rstrip(".")
+    cmd = [
+        ffmpeg_bin, "-nostdin", "-y",
+        "-i", input_path,
+        "-c:v", "libx264",
+        "-crf", crf_str,
+        "-preset", preset,
+    ]
+    if has_audio:
+        cmd.extend(["-c:a", "aac", "-b:a", "128k"])
+    else:
+        cmd.append("-an")
+    cmd.extend(["-pix_fmt", "yuv420p", "-movflags", "+faststart", output_path])
+    t0 = time.perf_counter()
+    res = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
+    elapsed = round(time.perf_counter() - t0, 3)
+    if res.returncode != 0 or not os.path.exists(output_path) or os.path.getsize(output_path) == 0:
+        raise RuntimeError(f"FFmpeg fixed-CRF ({crf_str}) failed exit={res.returncode}: {(res.stderr or '').strip()[-240:]}")
+    return elapsed, cmd
+
+
+def _build_excluded_row(
+    video_relpath: str,
+    video_filename: str,
+    method: str,
+    budget_ratio: float,
+    budget_bytes: int,
+    orig_meta: Dict[str, Any],
+    reason: str,
+) -> Dict[str, Any]:
+    return {
+        "video_relpath": video_relpath,
+        "video_filename": video_filename,
+        "status": "EXCLUDED",
+        "exclude_reason": reason or "unknown_error",
+        "width": int(orig_meta.get("width") or 0),
+        "height": int(orig_meta.get("height") or 0),
+        "fps": round(float(orig_meta.get("fps") or 0.0), 3),
+        "duration_s": round(float(orig_meta.get("duration") or 0.0), 2),
+        "has_audio": bool(orig_meta.get("audio_codec") and orig_meta.get("audio_codec") != "none"),
+        "method": method,
+        "crf_or_summary": "excluded",
+        "note": "excluded_due_to_failure",
+        "budget_ratio": round(float(budget_ratio), 2),
+        "budget_bytes": int(budget_bytes),
+        "original_size_bytes": int(orig_meta.get("size_bytes") or 0),
+        "size_bytes": 0,
+        "size_reduction_pct": 0.0,
+        "compression_ratio": 0.0,
+        "video_bitrate_kbps": 0.0,
+        "psnr_db": 0.0,
+        "psnr_capped": False,
+        "ssim": 0.0,
+        "vmaf": 0.0,
+        "vmaf_model": str(settings.vmaf_model),
+        "vmaf_subsample": int(settings.vmaf_subsample),
+        "encode_time_sec_mean": 0.0,
+        "encode_time_sec_std": 0.0,
+        "repeats": 0,
+        "estimated_bytes": 0,
+        "measured_bytes": 0,
+        "estimate_error_pct": 0.0,
+        "budget_met": False,
+        "execution_path": "EXCLUDED",
+        "path_verified": False,
+        "frame_count_orig": 0,
+        "frame_count_comp": 0,
+        "frame_count_match": False,
+        "pts_offset_sec": 0.0,
+        "pts_drift_sec": 0.0,
+        "fallback_used": False,
+        "fallback_reason": "none",
+        "per_segment_crfs": "[]",
+        "per_segment_tokens": "[]",
+        "matched_fixed_method": "none",
+        "matched_fixed_crf": "none",
+        "matched_size_diff_pct": 0.0,
+        "delta_psnr_db": 0.0,
+        "delta_ssim": 0.0,
+        "delta_vmaf": 0.0,
+    }
+
+
+def _measure_output_row(
+    video_path: str,
+    output_path: str,
+    orig_meta: Dict[str, Any],
+    orig_bytes: int,
+    has_audio: bool,
+    method: str,
+    crf_or_summary: str,
+    note: str,
+    budget_ratio: float,
+    budget_bytes: int,
+    encode_times: List[float],
+    estimated_bytes: int,
+    execution_path: str,
+    fallback_used: bool,
+    fallback_reason: str,
+    per_segment_crfs: List[Any],
+    per_segment_tokens: List[int],
+    boundary_verified: Optional[bool] = None,
+) -> Dict[str, Any]:
+    comp_fmt = probe_format_info(output_path)
+    comp_bytes = int(comp_fmt.get("size_bytes") or os.stat(output_path).st_size)
+    comp_meta = asyncio.run(extract_metadata(output_path))
+    psnr_res = asyncio.run(compute_psnr_ssim(video_path, output_path))
+    vmaf_res = asyncio.run(compute_vmaf(video_path, output_path))
+
+    psnr_val = psnr_res.get("psnr_db")
+    ssim_val = psnr_res.get("ssim")
+    vmaf_val = vmaf_res.get("vmaf")
+    if psnr_val is None or ssim_val is None or vmaf_val is None:
+        raise RuntimeError(f"Metric measurement incomplete (PSNR={psnr_val}, SSIM={ssim_val}, VMAF={vmaf_val})")
+
+    pm = probe_stream_path_metrics(video_path, output_path)
+    fps = float(orig_meta.get("fps") or comp_meta.get("fps") or 30.0)
+    drift_limit = max(0.05, 1.5 / max(1.0, fps))
+    pts_drift = float(pm["pts_drift_s"]) if pm.get("pts_drift_s") is not None else 999.0
+    pts_offset = float(pm["pts_offset_s"]) if pm.get("pts_offset_s") is not None else 0.0
+    fc_match = bool(pm.get("frame_count_match"))
+    path_ok = (not fallback_used) and fc_match and (pts_drift <= drift_limit)
+    if boundary_verified is not None:
+        path_ok = path_ok and bool(boundary_verified)
+
+    t_mean, t_std = _mean_std(encode_times)
+    dur = float(comp_meta.get("duration") or orig_meta.get("duration") or 0.0)
+    bitrate_kbps = compute_bitrate_kbps(comp_meta, comp_bytes, dur) or 0.0
+    red_pct = round(((orig_bytes - comp_bytes) / orig_bytes) * 100.0, 2) if orig_bytes > 0 else 0.0
+    ratio_val = round(orig_bytes / max(1, comp_bytes), 2)
+    est_bytes_int = int(max(1, estimated_bytes))
+    est_err_pct = round(((comp_bytes - est_bytes_int) / est_bytes_int) * 100.0, 2)
+
+    return {
+        "video_relpath": _repo_relpath(video_path),
+        "video_filename": os.path.basename(video_path),
+        "status": "OK",
+        "exclude_reason": "none",
+        "width": int(orig_meta.get("width") or 0),
+        "height": int(orig_meta.get("height") or 0),
+        "fps": round(fps, 3),
+        "duration_s": round(float(orig_meta.get("duration") or 0.0), 2),
+        "has_audio": bool(has_audio),
+        "method": method,
+        "crf_or_summary": crf_or_summary,
+        "note": note,
+        "budget_ratio": round(float(budget_ratio), 2),
+        "budget_bytes": int(budget_bytes),
+        "original_size_bytes": int(orig_bytes),
+        "size_bytes": int(comp_bytes),
+        "size_reduction_pct": red_pct,
+        "compression_ratio": ratio_val,
+        "video_bitrate_kbps": round(float(bitrate_kbps), 2),
+        "psnr_db": round(float(psnr_val), 2),
+        "psnr_capped": bool(psnr_res.get("psnr_capped", False)),
+        "ssim": round(float(ssim_val), 4),
+        "vmaf": round(float(vmaf_val), 2),
+        "vmaf_model": str(vmaf_res.get("vmaf_model") or settings.vmaf_model),
+        "vmaf_subsample": int(vmaf_res.get("vmaf_subsample") or settings.vmaf_subsample),
+        "encode_time_sec_mean": t_mean,
+        "encode_time_sec_std": t_std,
+        "repeats": len(encode_times),
+        "estimated_bytes": est_bytes_int,
+        "measured_bytes": int(comp_bytes),
+        "estimate_error_pct": est_err_pct,
+        "budget_met": bool(comp_bytes <= budget_bytes),
+        "execution_path": execution_path,
+        "path_verified": bool(path_ok),
+        "frame_count_orig": int(pm.get("original_frames") or 0),
+        "frame_count_comp": int(pm.get("output_frames") or 0),
+        "frame_count_match": fc_match,
+        "pts_offset_sec": round(pts_offset, 4),
+        "pts_drift_sec": round(pts_drift, 4),
+        "fallback_used": bool(fallback_used),
+        "fallback_reason": fallback_reason or "none",
+        "per_segment_crfs": json.dumps(per_segment_crfs),
+        "per_segment_tokens": json.dumps(per_segment_tokens),
+        "matched_fixed_method": "self",
+        "matched_fixed_crf": crf_or_summary,
+        "matched_size_diff_pct": 0.0,
+        "delta_psnr_db": 0.0,
+        "delta_ssim": 0.0,
+        "delta_vmaf": 0.0,
+    }
+
+
+def _select_uniform_segment_crf(candidates: List[SegmentCandidate], budget_bytes: int, opt: JasperOptimizer) -> int:
+    best_crf = 26
+    best_diff = float("inf")
+    for crf in range(16, 35):
+        est = sum(opt.estimate_segment_storage(c.base_size_bytes, crf, candidate=c) for c in candidates)
+        diff = abs(est - budget_bytes) + (0 if est <= budget_bytes else int(budget_bytes * 0.05))
+        if diff < best_diff:
+            best_diff = diff
+            best_crf = crf
+    return best_crf
+
+
+def _build_custom_allocations(
+    candidates: List[SegmentCandidate],
+    raw_segments: List[Dict[str, Any]],
+    crfs: List[int],
+    tokens: List[int],
+    opt: JasperOptimizer,
+) -> List[Dict[str, Any]]:
+    allocs: List[Dict[str, Any]] = []
+    for idx, c in enumerate(candidates):
+        q_i = int(crfs[idx])
+        z_i = int(tokens[idx])
+        s_i = opt.estimate_segment_storage(c.base_size_bytes, q_i, candidate=c)
+        uncal_s_i = opt.estimate_uncalibrated_storage(c.base_size_bytes, q_i, candidate=c)
+        util, r_val, l_val = opt.compute_utility(c.u_i, c.r_i, c.p_i, c.c_i, q_i, z_i)
+        seg = raw_segments[idx] if idx < len(raw_segments) else {}
+        allocs.append({
+            "segment_id": c.segment_id,
+            "q_i": q_i,
+            "z_i": z_i,
+            "s_i": s_i,
+            "uncalibrated_s_i": uncal_s_i,
+            "u_i": c.u_i,
+            "r_i": c.r_i,
+            "p_i": c.p_i,
+            "c_i": c.c_i,
+            "R_i": r_val,
+            "L_i": l_val,
+            "net_utility": util,
+            "tier": opt.determine_tier(z_i, c.u_i),
+            "start_time": seg.get("start_time", c.start_time),
+            "end_time": seg.get("end_time", c.end_time),
+            "duration": seg.get("duration", c.duration),
+            "title": seg.get("title", ""),
+            "summary": seg.get("summary", ""),
+            "facts": seg.get("facts", []),
+            "keyframe_path": seg.get("keyframe_path", ""),
+        })
+    return allocs
+
+
+def run_videos_dir_benchmark(
+    videos_dir: str,
+    out_dir: str,
+    repeats: int = 3,
+    fixed_crfs: Optional[List[int]] = None,
+    budget_ratios: Optional[List[float]] = None,
+    ablation_limit: int = 4,
+    token_budget: int = 800,
+    lambda_tradeoff: float = 1.0,
+    quality_floor_crf: int = 34,
+    ffmpeg_bin: str = "ffmpeg",
+    ffprobe_bin: str = "ffprobe",
+) -> int:
+    import copy
+    import datetime
+
+    vdir = os.path.abspath(videos_dir)
+    if not os.path.isdir(vdir):
+        raise FileNotFoundError(f"--videos-dir directory not found: '{videos_dir}'")
+
+    exts = {".mp4", ".mov", ".mkv", ".webm", ".avi"}
+    video_paths = sorted(
+        os.path.join(vdir, fn)
+        for fn in os.listdir(vdir)
+        if os.path.splitext(fn)[1].lower() in exts and os.path.isfile(os.path.join(vdir, fn))
+    )
+    if not video_paths:
+        raise RuntimeError(f"No supported video files found inside '{vdir}'.")
+
+    os.makedirs(out_dir, exist_ok=True)
+    repeats = max(1, int(repeats))
+    fixed_crfs = fixed_crfs or [23, 26, 28, 30]
+    budget_ratios = budget_ratios or [0.35, 0.55, 0.75]
+
+    all_rows: List[Dict[str, Any]] = []
+    excluded_rows: List[Dict[str, Any]] = []
+    video_inventory: List[Dict[str, Any]] = []
+    exact_commands: List[str] = [_sanitize_cmd_for_repo(sys.argv)]
+    opt = JasperOptimizer(q_floor=quality_floor_crf, lambda_tradeoff=lambda_tradeoff)
+
+    print("=" * 72, flush=True)
+    print(f"MULTI-VIDEO JASPER BENCHMARK ({len(video_paths)} videos, repeats={repeats})", flush=True)
+    print(f"Output Dir : {_repo_relpath(out_dir)}", flush=True)
+    print("=" * 72, flush=True)
+
+    with tempfile.TemporaryDirectory(prefix="jasper_bench_", dir=out_dir) as work_root:
+        for v_idx, vpath in enumerate(video_paths):
+            vname = os.path.basename(vpath)
+            vrel = _repo_relpath(vpath)
+            print(f"\n[{v_idx + 1}/{len(video_paths)}] {vname}", flush=True)
+
+            orig_meta = asyncio.run(extract_metadata(vpath))
+            orig_fmt = probe_format_info(vpath)
+            orig_bytes = int(orig_fmt.get("size_bytes") or os.stat(vpath).st_size)
+            orig_meta["size_bytes"] = orig_bytes
+            duration = float(orig_meta.get("duration") or 0.0)
+            has_audio = bool(orig_meta.get("audio_codec") and orig_meta.get("audio_codec") != "none")
+            fc_probe = probe_stream_path_metrics(vpath, vpath)
+            video_inventory.append({
+                "video_relpath": vrel,
+                "video_filename": vname,
+                "width": int(orig_meta.get("width") or 0),
+                "height": int(orig_meta.get("height") or 0),
+                "fps": round(float(orig_meta.get("fps") or 0.0), 3),
+                "duration_s": round(duration, 2),
+                "frame_count": int(fc_probe.get("original_frames") or 0),
+                "size_bytes": orig_bytes,
+                "has_audio": has_audio,
+            })
+
+            v_work = os.path.join(work_root, f"v_{v_idx:02d}")
+            os.makedirs(v_work, exist_ok=True)
+            v_rows: List[Dict[str, Any]] = []
+
+            def _record_excluded(method_name: str, b_ratio: float, b_bytes: int, err: Exception) -> None:
+                msg = f"{type(err).__name__}: {err}"
+                print(f"  [EXCLUDED] {method_name}: {msg}", flush=True)
+                ex_row = _build_excluded_row(vrel, vname, method_name, b_ratio, b_bytes, orig_meta, msg)
+                v_rows.append(ex_row)
+                excluded_rows.append({
+                    "video_relpath": vrel,
+                    "video_filename": vname,
+                    "method": method_name,
+                    "budget_ratio": round(b_ratio, 2),
+                    "budget_bytes": int(b_bytes),
+                    "exclude_reason": msg,
+                    "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                })
+
+            primary_budget = JasperOptimizer.scale_budget_for_video(orig_bytes, 0.55)
+            fixed_crf_metric_cache: Dict[str, Dict[str, Any]] = {}
+            segmented_metric_cache: Dict[int, Dict[str, Any]] = {}
+
+            # (a) Single-pass Fixed CRF at integer values [23, 26, 28, 30]
+            for crf in fixed_crfs:
+                m_name = f"fixed_crf_{crf}"
+                try:
+                    times = []
+                    rep_out = ""
+                    for rep in range(repeats):
+                        rep_out = os.path.join(v_work, f"{m_name}_r{rep}.mp4")
+                        dt, cmd_used = _run_single_pass_ffmpeg(vpath, rep_out, float(crf), has_audio, "faster", ffmpeg_bin)
+                        times.append(dt)
+                        if rep == 0 and len(exact_commands) < 12:
+                            exact_commands.append(_sanitize_cmd_for_repo(cmd_used))
+                    est_b = opt.estimate_uncalibrated_storage(orig_bytes, int(crf))
+                    row = _measure_output_row(
+                        vpath, rep_out, orig_meta, orig_bytes, has_audio, m_name,
+                        f"CRF {crf}", "single_pass_integer_crf", 0.55, primary_budget,
+                        times, est_b, "FIXED_CRF", False, "none", [int(crf)], [0],
+                    )
+                    fixed_crf_metric_cache[str(int(crf))] = row
+                    v_rows.append(row)
+                    print(f"  -> {m_name}: {row['size_bytes']:,} B | PSNR={row['psnr_db']} VMAF={row['vmaf']} | t={row['encode_time_sec_mean']:.2f}s", flush=True)
+                except Exception as exc:
+                    _record_excluded(m_name, 0.55, primary_budget, exc)
+
+            # Shared content analysis & R-D calibration once per video so segment boundaries match across JASPER/Segmented-CRF/Ablations
+            analysis = asyncio.run(analyze_video_jasper(
+                job_id=f"bench_{v_idx}",
+                filepath=vpath,
+                total_bytes=orig_bytes,
+                duration=duration,
+                output_dir=os.path.join(v_work, "keyframes"),
+                width=int(orig_meta.get("width") or 1280),
+                height=int(orig_meta.get("height") or 720),
+                fps=float(orig_meta.get("fps") or 30.0),
+            ))
+            cands = analysis["segment_candidates"]
+            raw_segs = analysis["segments"]
+            asyncio.run(calibrate_jasper_segments(
+                input_file=vpath,
+                candidates=cands,
+                segments_raw=raw_segs,
+                output_dir=os.path.join(v_work, "calibration"),
+            ))
+
+            # Run (d) JASPER-AW, (b) Fixed CRF size-matched, and (c) Segmented Fixed CRF for each budget ratio
+            for b_ratio in budget_ratios:
+                b_bytes = JasperOptimizer.scale_budget_for_video(orig_bytes, b_ratio)
+                tag = f"{b_ratio:.2f}"
+                jasper_size_for_match = b_bytes
+
+                # (d) JASPER-AW
+                m_j = f"jasper_aw_{tag}"
+                try:
+                    j_opt_res = opt.optimize(cands, B_v=b_bytes, B_t=token_budget)
+                    base_allocs = j_opt_res["allocations"]
+                    for a in base_allocs:
+                        sm = next((s for s in raw_segs if s["segment_id"] == a["segment_id"]), None)
+                        if sm:
+                            a.update({k: sm[k] for k in ("start_time", "end_time", "duration", "title", "summary", "facts", "keyframe_path") if k in sm})
+                    times = []
+                    last_res: Dict[str, Any] = {}
+                    for rep in range(repeats):
+                        alloc_copy = copy.deepcopy(base_allocs)
+                        last_res = asyncio.run(compress_video_jasper(
+                            job_id=f"j_{v_idx}_{tag}_{rep}",
+                            input_file=vpath,
+                            allocations=alloc_copy,
+                            output_dir=os.path.join(v_work, f"{m_j}_r{rep}"),
+                            budget_v_bytes=b_bytes,
+                            quality_floor_crf=quality_floor_crf,
+                            probe_cache=None,
+                            adjust_to_budget=True,
+                            compute_quality_metrics=False,
+                        ))
+                        times.append(float(last_res["encode_time_sec"]))
+                    if len(exact_commands) < 20:
+                        for c_str in (last_res.get("environment") or {}).get("command_lines", [])[:2]:
+                            exact_commands.append(_sanitize_cmd_for_repo(c_str))
+                    crfs_used = [int(sc["final_crf"]) for sc in last_res.get("segment_calibration", [])] or [int(a["q_i"]) for a in base_allocs]
+                    toks_used = [int(a.get("z_i", 0)) for a in base_allocs]
+                    jasper_size_for_match = int(last_res["compressed_size_bytes"])
+                    row = _measure_output_row(
+                        vpath, last_res["compressed_filepath"], orig_meta, orig_bytes, has_audio,
+                        m_j, str(last_res["crf_used"]), "jasper_adaptive_calibrated",
+                        b_ratio, b_bytes, times, int(last_res.get("estimated_bytes") or b_bytes),
+                        str(last_res["execution_path"]), bool(last_res.get("fallback_used")),
+                        str(last_res.get("fallback_reason") or "none"),
+                        crfs_used, toks_used,
+                        boundary_verified=(last_res.get("boundary_trace") or {}).get("verified"),
+                    )
+                    v_rows.append(row)
+                    print(f"  -> {m_j}: {row['size_bytes']:,} B (budget_met={row['budget_met']}) | PSNR={row['psnr_db']} VMAF={row['vmaf']}", flush=True)
+                except Exception as exc:
+                    _record_excluded(m_j, b_ratio, b_bytes, exc)
+
+                # (b) Fixed CRF size-matched via bisection (fractional CRF permitted)
+                m_fm = f"fixed_crf_matched_{tag}"
+                try:
+                    lo, hi = 12.0, 44.0
+                    best_crf = 26.0
+                    best_diff = float("inf")
+                    tested: Dict[float, Tuple[int, float, str]] = {}
+                    for step in range(8):
+                        mid = round((lo + hi) * 0.5, 2)
+                        if mid in tested:
+                            sz, dt_s, p_out = tested[mid]
+                        else:
+                            p_out = os.path.join(v_work, f"{m_fm}_search_{step}.mp4")
+                            dt_s, _ = _run_single_pass_ffmpeg(vpath, p_out, mid, has_audio, "faster", ffmpeg_bin)
+                            sz = int(probe_format_info(p_out).get("size_bytes") or os.stat(p_out).st_size)
+                            tested[mid] = (sz, dt_s, p_out)
+                        rel = abs(sz - jasper_size_for_match) / float(max(1, jasper_size_for_match))
+                        if rel < best_diff:
+                            best_diff = rel
+                            best_crf = mid
+                        if rel <= 0.015:
+                            break
+                        if sz > jasper_size_for_match:
+                            lo = mid
+                        else:
+                            hi = mid
+                        if (hi - lo) < 0.05:
+                            break
+                    crf_lbl = f"{best_crf:.2f}".rstrip("0").rstrip(".")
+                    if crf_lbl in fixed_crf_metric_cache:
+                        cached_row = dict(fixed_crf_metric_cache[crf_lbl])
+                        cached_row["method"] = m_fm
+                        cached_row["note"] = "fractional_crf_bisection_matched"
+                        cached_row["budget_ratio"] = round(float(b_ratio), 2)
+                        cached_row["budget_bytes"] = int(b_bytes)
+                        cached_row["budget_met"] = bool(int(cached_row["size_bytes"]) <= int(b_bytes))
+                        row = cached_row
+                    else:
+                        times = []
+                        rep_out = ""
+                        for rep in range(repeats):
+                            rep_out = os.path.join(v_work, f"{m_fm}_r{rep}.mp4")
+                            dt_r, _ = _run_single_pass_ffmpeg(vpath, rep_out, best_crf, has_audio, "faster", ffmpeg_bin)
+                            times.append(dt_r)
+                        est_m = int(round(orig_bytes * math.pow(2.0, (26.0 - best_crf) / 6.0)))
+                        row = _measure_output_row(
+                            vpath, rep_out, orig_meta, orig_bytes, has_audio, m_fm,
+                            f"CRF {crf_lbl}", "fractional_crf_bisection_matched",
+                            b_ratio, b_bytes, times, est_m, "FIXED_CRF", False, "none",
+                            [best_crf], [0],
+                        )
+                        fixed_crf_metric_cache[crf_lbl] = row
+                    v_rows.append(row)
+                    print(f"  -> {m_fm}: {row['crf_or_summary']} -> {row['size_bytes']:,} B | PSNR={row['psnr_db']} VMAF={row['vmaf']}", flush=True)
+                except Exception as exc:
+                    _record_excluded(m_fm, b_ratio, b_bytes, exc)
+
+                # (c) Segmented Fixed CRF (exact same segment boundaries as JASPER-AW, one uniform CRF)
+                m_sf = f"segmented_fixed_crf_{tag}"
+                try:
+                    u_crf = _select_uniform_segment_crf(cands, b_bytes, opt)
+                    if u_crf in segmented_metric_cache:
+                        row = dict(segmented_metric_cache[u_crf])
+                        row["method"] = m_sf
+                        row["budget_ratio"] = round(float(b_ratio), 2)
+                        row["budget_bytes"] = int(b_bytes)
+                        row["budget_met"] = bool(int(row["size_bytes"]) <= int(b_bytes))
+                    else:
+                        base_seg_allocs = _build_custom_allocations(
+                            cands, raw_segs, [u_crf] * len(cands), [0] * len(cands), opt
+                        )
+                        times = []
+                        last_res = {}
+                        for rep in range(repeats):
+                            last_res = asyncio.run(compress_video_jasper(
+                                job_id=f"sf_{v_idx}_{tag}_{rep}",
+                                input_file=vpath,
+                                allocations=copy.deepcopy(base_seg_allocs),
+                                output_dir=os.path.join(v_work, f"{m_sf}_r{rep}"),
+                                budget_v_bytes=b_bytes,
+                                quality_floor_crf=quality_floor_crf,
+                                probe_cache=None,
+                                adjust_to_budget=False,
+                                compute_quality_metrics=False,
+                            ))
+                            times.append(float(last_res["encode_time_sec"]))
+                        row = _measure_output_row(
+                            vpath, last_res["compressed_filepath"], orig_meta, orig_bytes, has_audio,
+                            m_sf, f"CRF {u_crf} (segmented)", "segmented_uniform_crf_control",
+                            b_ratio, b_bytes, times, int(last_res.get("estimated_bytes") or b_bytes),
+                            str(last_res["execution_path"]), bool(last_res.get("fallback_used")),
+                            str(last_res.get("fallback_reason") or "none"),
+                            [u_crf] * len(cands), [0] * len(cands),
+                            boundary_verified=(last_res.get("boundary_trace") or {}).get("verified"),
+                        )
+                        segmented_metric_cache[u_crf] = row
+                    v_rows.append(row)
+                    print(f"  -> {m_sf}: {row['size_bytes']:,} B | PSNR={row['psnr_db']} VMAF={row['vmaf']}", flush=True)
+                except Exception as exc:
+                    _record_excluded(m_sf, b_ratio, b_bytes, exc)
+
+            # (e) Ablations on up to `ablation_limit` videos (default 4) at budget ratio 0.55
+            if v_idx < ablation_limit:
+                b_abl = primary_budget
+                # e1: uniform CRF + adaptive tokens
+                try:
+                    j_opt_tok = opt.optimize(cands, B_v=b_abl, B_t=token_budget)
+                    u_crf = _select_uniform_segment_crf(cands, b_abl, opt)
+                    toks_z = [int(a.get("z_i", 0)) for a in j_opt_tok["allocations"]]
+                    abl1_allocs = _build_custom_allocations(cands, raw_segs, [u_crf] * len(cands), toks_z, opt)
+                    times = []
+                    last_res = {}
+                    for rep in range(repeats):
+                        last_res = asyncio.run(compress_video_jasper(
+                            job_id=f"ab1_{v_idx}_{rep}", input_file=vpath,
+                            allocations=copy.deepcopy(abl1_allocs),
+                            output_dir=os.path.join(v_work, f"abl_ucrf_r{rep}"),
+                            budget_v_bytes=b_abl, quality_floor_crf=quality_floor_crf,
+                            probe_cache=None, adjust_to_budget=False,
+                        ))
+                        times.append(float(last_res["encode_time_sec"]))
+                    v_rows.append(_measure_output_row(
+                        vpath, last_res["compressed_filepath"], orig_meta, orig_bytes, has_audio,
+                        "ablation_uniform_crf", f"CRF {u_crf} (uniform)", "ablation_uniform_crf_with_tokens",
+                        0.55, b_abl, times, int(last_res.get("estimated_bytes") or b_abl),
+                        str(last_res["execution_path"]), bool(last_res.get("fallback_used")),
+                        str(last_res.get("fallback_reason") or "none"),
+                        [u_crf] * len(cands), toks_z,
+                        boundary_verified=(last_res.get("boundary_trace") or {}).get("verified"),
+                    ))
+                except Exception as exc:
+                    _record_excluded("ablation_uniform_crf", 0.55, b_abl, exc)
+
+                # e2: no context tokens Z={0}
+                try:
+                    j_notok = opt.optimize(cands, B_v=b_abl, B_t=0)
+                    allocs_nt = j_notok["allocations"]
+                    for a in allocs_nt:
+                        sm = next((s for s in raw_segs if s["segment_id"] == a["segment_id"]), None)
+                        if sm:
+                            a.update({k: sm[k] for k in ("start_time", "end_time", "duration", "title", "summary", "facts", "keyframe_path") if k in sm})
+                    times = []
+                    last_res = {}
+                    for rep in range(repeats):
+                        last_res = asyncio.run(compress_video_jasper(
+                            job_id=f"ab2_{v_idx}_{rep}", input_file=vpath,
+                            allocations=copy.deepcopy(allocs_nt),
+                            output_dir=os.path.join(v_work, f"abl_notok_r{rep}"),
+                            budget_v_bytes=b_abl, quality_floor_crf=quality_floor_crf,
+                            probe_cache=None, adjust_to_budget=True,
+                        ))
+                        times.append(float(last_res["encode_time_sec"]))
+                    crfs_nt = [int(sc["final_crf"]) for sc in last_res.get("segment_calibration", [])] or [int(a["q_i"]) for a in allocs_nt]
+                    v_rows.append(_measure_output_row(
+                        vpath, last_res["compressed_filepath"], orig_meta, orig_bytes, has_audio,
+                        "ablation_no_tokens", str(last_res["crf_used"]), "ablation_zero_context_tokens",
+                        0.55, b_abl, times, int(last_res.get("estimated_bytes") or b_abl),
+                        str(last_res["execution_path"]), bool(last_res.get("fallback_used")),
+                        str(last_res.get("fallback_reason") or "none"),
+                        crfs_nt, [0] * len(cands),
+                        boundary_verified=(last_res.get("boundary_trace") or {}).get("verified"),
+                    ))
+                except Exception as exc:
+                    _record_excluded("ablation_no_tokens", 0.55, b_abl, exc)
+
+                # e3: no quality floor (allow up to CRF 46)
+                try:
+                    opt_nf = JasperOptimizer(q_floor=46, lambda_tradeoff=lambda_tradeoff)
+                    opt_nf.CRF_CHOICES = list(range(16, 48, 2))
+                    j_nf = opt_nf.optimize(cands, B_v=b_abl, B_t=token_budget)
+                    allocs_nf = j_nf["allocations"]
+                    for a in allocs_nf:
+                        sm = next((s for s in raw_segs if s["segment_id"] == a["segment_id"]), None)
+                        if sm:
+                            a.update({k: sm[k] for k in ("start_time", "end_time", "duration", "title", "summary", "facts", "keyframe_path") if k in sm})
+                    times = []
+                    last_res = {}
+                    for rep in range(repeats):
+                        last_res = asyncio.run(compress_video_jasper(
+                            job_id=f"ab3_{v_idx}_{rep}", input_file=vpath,
+                            allocations=copy.deepcopy(allocs_nf),
+                            output_dir=os.path.join(v_work, f"abl_nofloor_r{rep}"),
+                            budget_v_bytes=b_abl, quality_floor_crf=46,
+                            probe_cache=None, adjust_to_budget=True,
+                        ))
+                        times.append(float(last_res["encode_time_sec"]))
+                    crfs_nf = [int(sc["final_crf"]) for sc in last_res.get("segment_calibration", [])] or [int(a["q_i"]) for a in allocs_nf]
+                    toks_nf = [int(a.get("z_i", 0)) for a in allocs_nf]
+                    v_rows.append(_measure_output_row(
+                        vpath, last_res["compressed_filepath"], orig_meta, orig_bytes, has_audio,
+                        "ablation_no_floor", str(last_res["crf_used"]), "ablation_unconstrained_quality_floor",
+                        0.55, b_abl, times, int(last_res.get("estimated_bytes") or b_abl),
+                        str(last_res["execution_path"]), bool(last_res.get("fallback_used")),
+                        str(last_res.get("fallback_reason") or "none"),
+                        crfs_nf, toks_nf,
+                        boundary_verified=(last_res.get("boundary_trace") or {}).get("verified"),
+                    ))
+                except Exception as exc:
+                    _record_excluded("ablation_no_floor", 0.55, b_abl, exc)
+
+            # Populate Matched-Size Comparison for every JASPER-AW row on this video
+            fixed_candidates = [
+                r for r in v_rows
+                if r["status"] == "OK" and (r["method"].startswith("fixed_crf_"))
+            ]
+            for r in v_rows:
+                if r["status"] == "OK" and r["method"].startswith("jasper_aw_") and fixed_candidates:
+                    closest = min(
+                        fixed_candidates,
+                        key=lambda fx: abs(fx["size_bytes"] - r["size_bytes"]) / float(max(1, r["size_bytes"]))
+                    )
+                    r["matched_fixed_method"] = closest["method"]
+                    r["matched_fixed_crf"] = closest["crf_or_summary"]
+                    r["matched_size_diff_pct"] = round(
+                        ((r["size_bytes"] - closest["size_bytes"]) / float(max(1, closest["size_bytes"]))) * 100.0, 2
+                    )
+                    r["delta_psnr_db"] = round(r["psnr_db"] - closest["psnr_db"], 2)
+                    r["delta_ssim"] = round(r["ssim"] - closest["ssim"], 4)
+                    r["delta_vmaf"] = round(r["vmaf"] - closest["vmaf"], 2)
+
+            all_rows.extend(v_rows)
+
+    # Compute Summary CSV (method aggregates + JASPER wins/ties/loses + BD metrics)
+    method_order: List[str] = []
+    for r in all_rows:
+        if r["method"] not in method_order:
+            method_order.append(r["method"])
+
+    # Per-video BD curves comparing jasper_aw_* vs fixed_crf_matched_*
+    bd_psnr_vals: List[float] = []
+    bd_vmaf_vals: List[float] = []
+    bd_rate_vals: List[float] = []
+    for v_rel in sorted({r["video_relpath"] for r in all_rows}):
+        j_pts_p = [(r["video_bitrate_kbps"], r["psnr_db"]) for r in all_rows if r["video_relpath"] == v_rel and r["status"] == "OK" and r["method"].startswith("jasper_aw_")]
+        f_pts_p = [(r["video_bitrate_kbps"], r["psnr_db"]) for r in all_rows if r["video_relpath"] == v_rel and r["status"] == "OK" and r["method"].startswith("fixed_crf_matched_")]
+        j_pts_v = [(r["video_bitrate_kbps"], r["vmaf"]) for r in all_rows if r["video_relpath"] == v_rel and r["status"] == "OK" and r["method"].startswith("jasper_aw_")]
+        f_pts_v = [(r["video_bitrate_kbps"], r["vmaf"]) for r in all_rows if r["video_relpath"] == v_rel and r["status"] == "OK" and r["method"].startswith("fixed_crf_matched_")]
+        bd_p, bd_r, p_note = _piecewise_bd_metrics(j_pts_p, f_pts_p)
+        bd_v, _, v_note = _piecewise_bd_metrics(j_pts_v, f_pts_v)
+        if p_note != "insufficient_points" and p_note != "no_rate_overlap":
+            bd_psnr_vals.append(bd_p)
+            if p_note == "computed":
+                bd_rate_vals.append(bd_r)
+        if v_note != "insufficient_points" and v_note != "no_rate_overlap":
+            bd_vmaf_vals.append(bd_v)
+
+    avg_bd_psnr = _mean_std(bd_psnr_vals)[0] if bd_psnr_vals else 0.0
+    avg_bd_vmaf = _mean_std(bd_vmaf_vals)[0] if bd_vmaf_vals else 0.0
+    avg_bd_rate = _mean_std(bd_rate_vals)[0] if bd_rate_vals else 0.0
+
+    summary_rows: List[Dict[str, Any]] = []
+    for m_name in method_order:
+        m_ok = [r for r in all_rows if r["method"] == m_name and r["status"] == "OK"]
+        m_ex = [r for r in all_rows if r["method"] == m_name and r["status"] == "EXCLUDED"]
+        sz_m, sz_s = _mean_std([float(r["size_bytes"]) for r in m_ok])
+        p_m, p_s = _mean_std([float(r["psnr_db"]) for r in m_ok])
+        s_m, s_s = _mean_std([float(r["ssim"]) for r in m_ok])
+        v_m, v_s = _mean_std([float(r["vmaf"]) for r in m_ok])
+        t_m, t_s = _mean_std([float(r["encode_time_sec_mean"]) for r in m_ok])
+
+        wins_p = sum(1 for r in m_ok if m_name.startswith("jasper_aw_") and r["delta_psnr_db"] > 0.01)
+        ties_p = sum(1 for r in m_ok if m_name.startswith("jasper_aw_") and abs(r["delta_psnr_db"]) <= 0.01)
+        loses_p = sum(1 for r in m_ok if m_name.startswith("jasper_aw_") and r["delta_psnr_db"] < -0.01)
+
+        wins_s = sum(1 for r in m_ok if m_name.startswith("jasper_aw_") and r["delta_ssim"] > 0.0005)
+        ties_s = sum(1 for r in m_ok if m_name.startswith("jasper_aw_") and abs(r["delta_ssim"]) <= 0.0005)
+        loses_s = sum(1 for r in m_ok if m_name.startswith("jasper_aw_") and r["delta_ssim"] < -0.0005)
+
+        wins_v = sum(1 for r in m_ok if m_name.startswith("jasper_aw_") and r["delta_vmaf"] > 0.05)
+        ties_v = sum(1 for r in m_ok if m_name.startswith("jasper_aw_") and abs(r["delta_vmaf"]) <= 0.05)
+        loses_v = sum(1 for r in m_ok if m_name.startswith("jasper_aw_") and r["delta_vmaf"] < -0.05)
+
+        summary_rows.append({
+            "summary_type": "method_aggregate",
+            "method": m_name,
+            "videos_evaluated": len({r["video_relpath"] for r in m_ok}),
+            "runs_ok": len(m_ok),
+            "runs_excluded": len(m_ex),
+            "size_bytes_mean": sz_m,
+            "size_bytes_std": sz_s,
+            "psnr_db_mean": p_m,
+            "psnr_db_std": p_s,
+            "ssim_mean": s_m,
+            "ssim_std": s_s,
+            "vmaf_mean": v_m,
+            "vmaf_std": v_s,
+            "encode_time_sec_mean": t_m,
+            "encode_time_sec_std": t_s,
+            "budget_met_count": sum(1 for r in m_ok if r["budget_met"]),
+            "jasper_wins_psnr": wins_p,
+            "jasper_ties_psnr": ties_p,
+            "jasper_loses_psnr": loses_p,
+            "jasper_wins_ssim": wins_s,
+            "jasper_ties_ssim": ties_s,
+            "jasper_loses_ssim": loses_s,
+            "jasper_wins_vmaf": wins_v,
+            "jasper_ties_vmaf": ties_v,
+            "jasper_loses_vmaf": loses_v,
+            "bd_psnr_db": avg_bd_psnr if m_name.startswith("jasper_aw_") else 0.0,
+            "bd_vmaf": avg_bd_vmaf if m_name.startswith("jasper_aw_") else 0.0,
+            "bd_rate_psnr_pct": avg_bd_rate if m_name.startswith("jasper_aw_") else 0.0,
+            "notes": "aggregated_across_ok_runs",
+        })
+
+    # Overall JASPER-AW across all budget tiers vs closest matched Fixed-CRF
+    j_all = [r for r in all_rows if r["status"] == "OK" and r["method"].startswith("jasper_aw_")]
+    if j_all:
+        sz_m, sz_s = _mean_std([float(r["size_bytes"]) for r in j_all])
+        p_m, p_s = _mean_std([float(r["psnr_db"]) for r in j_all])
+        s_m, s_s = _mean_std([float(r["ssim"]) for r in j_all])
+        v_m, v_s = _mean_std([float(r["vmaf"]) for r in j_all])
+        t_m, t_s = _mean_std([float(r["encode_time_sec_mean"]) for r in j_all])
+        summary_rows.append({
+            "summary_type": "overall_jasper_vs_fixed",
+            "method": "jasper_aw_all_budgets",
+            "videos_evaluated": len({r["video_relpath"] for r in j_all}),
+            "runs_ok": len(j_all),
+            "runs_excluded": len(excluded_rows),
+            "size_bytes_mean": sz_m,
+            "size_bytes_std": sz_s,
+            "psnr_db_mean": p_m,
+            "psnr_db_std": p_s,
+            "ssim_mean": s_m,
+            "ssim_std": s_s,
+            "vmaf_mean": v_m,
+            "vmaf_std": v_s,
+            "encode_time_sec_mean": t_m,
+            "encode_time_sec_std": t_s,
+            "budget_met_count": sum(1 for r in j_all if r["budget_met"]),
+            "jasper_wins_psnr": sum(1 for r in j_all if r["delta_psnr_db"] > 0.01),
+            "jasper_ties_psnr": sum(1 for r in j_all if abs(r["delta_psnr_db"]) <= 0.01),
+            "jasper_loses_psnr": sum(1 for r in j_all if r["delta_psnr_db"] < -0.01),
+            "jasper_wins_ssim": sum(1 for r in j_all if r["delta_ssim"] > 0.0005),
+            "jasper_ties_ssim": sum(1 for r in j_all if abs(r["delta_ssim"]) <= 0.0005),
+            "jasper_loses_ssim": sum(1 for r in j_all if r["delta_ssim"] < -0.0005),
+            "jasper_wins_vmaf": sum(1 for r in j_all if r["delta_vmaf"] > 0.05),
+            "jasper_ties_vmaf": sum(1 for r in j_all if abs(r["delta_vmaf"]) <= 0.05),
+            "jasper_loses_vmaf": sum(1 for r in j_all if r["delta_vmaf"] < -0.05),
+            "bd_psnr_db": avg_bd_psnr,
+            "bd_vmaf": avg_bd_vmaf,
+            "bd_rate_psnr_pct": avg_bd_rate,
+            "notes": f"bd_computed_across_{len(bd_psnr_vals)}_videos",
+        })
+
+    # Write results.csv, summary.csv, excluded_runs.csv, video_list.csv, environment.json
+    def _write_csv(filename: str, fieldnames: List[str], rows_data: List[Dict[str, Any]]) -> str:
+        out_p = os.path.join(out_dir, filename)
+        with open(out_p, "w", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=fieldnames)
+            writer.writeheader()
+            for r in rows_data:
+                clean_r = {}
+                for k in fieldnames:
+                    val = r.get(k)
+                    if val is None or val == "":
+                        clean_r[k] = "none"
+                    else:
+                        clean_r[k] = val
+                writer.writerow(clean_r)
+        return out_p
+
+    results_csv = _write_csv("results.csv", RESULTS_CSV_FIELDS, all_rows)
+    summary_csv = _write_csv("summary.csv", SUMMARY_CSV_FIELDS, summary_rows)
+    excluded_csv = _write_csv("excluded_runs.csv", EXCLUDED_CSV_FIELDS, excluded_rows)
+    videolist_csv = _write_csv("video_list.csv", VIDEO_LIST_CSV_FIELDS, video_inventory)
+
+    enc_env = get_encoder_environment()
+    env_payload = {
+        "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "cpu": enc_env.get("cpu_model"),
+        "ram_gb": _get_ram_gb(),
+        "os": enc_env.get("os"),
+        "python_version": platform.python_version(),
+        "ffmpeg_version": enc_env.get("ffmpeg_version"),
+        "libx264_version": enc_env.get("x264_version"),
+        "libvmaf_model": settings.vmaf_model,
+        "libvmaf_subsample": settings.vmaf_subsample,
+        "preset": "faster",
+        "repeats": repeats,
+        "videos_dir": _repo_relpath(vdir),
+        "video_count": len(video_inventory),
+        "budget_ratios": budget_ratios,
+        "fixed_crfs": fixed_crfs,
+        "ablation_video_limit": ablation_limit,
+        "exact_commands": exact_commands,
+        "outputs": {
+            "results_csv": _repo_relpath(results_csv),
+            "summary_csv": _repo_relpath(summary_csv),
+            "excluded_runs_csv": _repo_relpath(excluded_csv),
+            "video_list_csv": _repo_relpath(videolist_csv),
+        },
+    }
+    env_json_path = os.path.join(out_dir, "environment.json")
+    with open(env_json_path, "w", encoding="utf-8") as f:
+        json.dump(env_payload, f, indent=2)
+
+    print("\n" + "=" * 72, flush=True)
+    print(f"COMPLETED: {len(all_rows)} rows ({len(excluded_rows)} excluded)", flush=True)
+    print(f"  results.csv      -> {_repo_relpath(results_csv)}", flush=True)
+    print(f"  summary.csv      -> {_repo_relpath(summary_csv)}", flush=True)
+    print(f"  excluded_runs.csv-> {_repo_relpath(excluded_csv)}", flush=True)
+    print(f"  video_list.csv   -> {_repo_relpath(videolist_csv)}", flush=True)
+    print(f"  environment.json -> {_repo_relpath(env_json_path)}", flush=True)
+    print("=" * 72, flush=True)
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="SmartCompress / JASPER Comparative Benchmark Runner",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter
     )
+
+    # Multi-video directory mode (Task 6)
+    parser.add_argument("--videos-dir", type=str, default="", help="Folder of videos to evaluate across all baselines, JASPER-AW, and ablations")
+    parser.add_argument("--repeats", type=int, default=3, help="Number of encode repeats per (video, method) for mean/std encode_time_sec")
+    parser.add_argument("--fixed-crfs", nargs="+", type=int, default=[23, 26, 28, 30], help="Integer single-pass Fixed-CRF values for --videos-dir mode")
+    parser.add_argument("--budget-ratios", nargs="+", type=float, default=[0.35, 0.55, 0.75], help="JASPER-AW & matched/segmented budget ratios for --videos-dir mode")
+    parser.add_argument("--ablation-videos", type=int, default=4, help="Maximum number of videos to run ablation studies on in --videos-dir mode")
 
     # Pilot video inputs via explicit command-line flags
     parser.add_argument("--talking-head", type=str, default="", help="Path to talking-head / lecture pilot clip")
@@ -1682,7 +2774,7 @@ def main():
     parser.add_argument("--category", type=str, default="general", help="Category label for single clip")
 
     # Output directory
-    parser.add_argument("--output-dir", type=str, default="storage/experiments/crf_study_v2", help="Root directory for experiment outputs")
+    parser.add_argument("--output-dir", type=str, default="", help="Root directory for experiment outputs")
 
     # Sweep settings
     parser.add_argument("--crfs", nargs="+", type=int, default=PRIMARY_CRFS, help="Primary overlapping Fixed-CRF list")
@@ -1698,7 +2790,25 @@ def main():
 
     args = parser.parse_args()
 
-    out_dir = os.path.abspath(args.output_dir)
+    if args.videos_dir:
+        out_dir = os.path.abspath(args.output_dir or str(PROJECT_ROOT / "experiments" / "results"))
+        sys.exit(
+            run_videos_dir_benchmark(
+                videos_dir=args.videos_dir,
+                out_dir=out_dir,
+                repeats=args.repeats,
+                fixed_crfs=args.fixed_crfs,
+                budget_ratios=args.budget_ratios,
+                ablation_limit=args.ablation_videos,
+                token_budget=args.token_budget,
+                lambda_tradeoff=args.lambda_tradeoff,
+                quality_floor_crf=args.quality_floor,
+                ffmpeg_bin=args.ffmpeg_bin,
+                ffprobe_bin=args.ffprobe_bin,
+            )
+        )
+
+    out_dir = os.path.abspath(args.output_dir or "storage/experiments/crf_study_v2")
     os.makedirs(out_dir, exist_ok=True)
 
     crf_list = sorted(list(set(args.crfs)))

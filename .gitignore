@@ -61,6 +61,7 @@ backend/jasper_recoveries/
 backend/*.mp4
 backend/concat.txt
 backend/temp/
+experiments/results/jasper_bench_*/
 test_chrome.js
 test_cdp.js
 upload_to_github.bat

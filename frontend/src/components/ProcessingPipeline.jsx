@@ -5,6 +5,8 @@ import {
   ArrowDownToLine, Zap, ShieldCheck, ChevronLeft, ChevronRight, 
   Sparkles, Download, Play, Film, Clock, Eye, Layers
 } from 'lucide-react';
+import MetricsValidationCard from './MetricsValidationCard';
+import { formatMB, formatDuration, isLectureTopicsVisible } from '../utils/format';
 
 const STAGES = [
   { id: 1, label: 'Video Ready', icon: ArrowDownToLine },
@@ -51,9 +53,7 @@ export default function ProcessingPipeline({
   };
 
   const formatBytes = (bytes) => {
-    if (!bytes || bytes === 0) return '0 MB';
-    const mb = bytes / (1024 * 1024);
-    return mb.toFixed(2) + ' MB';
+    return formatMB(bytes);
   };
 
   const sceneAnalysis = metadata?.scene_analysis || {};
@@ -241,7 +241,7 @@ export default function ProcessingPipeline({
                   </div>
                   <div className="bg-zinc-950/70 p-3.5 rounded-xl border border-white/5">
                     <p className="text-[10px] uppercase font-bold text-zinc-500 mb-1">Duration</p>
-                    <p className="text-sm font-bold text-zinc-200">{metadata?.duration ? `${Math.floor(metadata.duration / 60)}:${Math.floor(metadata.duration % 60).toString().padStart(2, '0')}` : '00:00'}</p>
+                    <p className="text-sm font-bold text-zinc-200">{metadata?.duration ? formatDuration(metadata.duration) : '0.00 s'}</p>
                   </div>
                   <div className="bg-zinc-950/70 p-3.5 rounded-xl border border-white/5">
                     <p className="text-[10px] uppercase font-bold text-zinc-500 mb-1">Framerate</p>
@@ -346,7 +346,7 @@ export default function ProcessingPipeline({
                     </div>
                   </div>
 
-                  {(metadata?.topics && metadata.topics.length > 0) ? (
+                  {isLectureTopicsVisible(metadata) ? (
                     <div className="mt-4 pt-3 border-t border-white/5">
                       <p className="text-[10px] uppercase font-bold text-zinc-500 mb-2">Detected Lecture Topics ({metadata.topics.length}):</p>
                       <div className="flex flex-wrap gap-2">
@@ -397,16 +397,45 @@ export default function ProcessingPipeline({
 
             {/* ---------------- SLIDE 6: Checking Quality ---------------- */}
             {activeSlide === 6 && (
-              <motion.div initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} className="w-full max-w-lg">
+              <motion.div initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} className="w-full max-w-xl space-y-4">
                 <div className="bg-zinc-950/70 p-6 rounded-2xl border border-white/5 text-center">
-                  <div className="inline-flex p-3 rounded-2xl bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 mb-4">
+                  <div className={`inline-flex p-3 rounded-2xl border mb-4 ${
+                    metadata?.quality_check?.status === 'failed'
+                      ? 'bg-red-500/10 text-red-400 border-red-500/20'
+                      : 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20'
+                  }`}>
                     <ShieldCheck className="w-8 h-8" />
                   </div>
-                  <h3 className="text-lg font-bold text-white mb-2">Quality Verification</h3>
-                  <span className="px-4 py-1.5 rounded-full text-xs font-bold bg-emerald-500/20 text-emerald-400 border border-emerald-500/30">
-                    Quality Check: Passed
+                  <h3 className="text-lg font-bold text-white mb-2">Integrity &amp; Quality Verification</h3>
+                  <span className={`px-4 py-1.5 rounded-full text-xs font-bold border ${
+                    metadata?.quality_check?.status === 'failed'
+                      ? 'bg-red-500/20 text-red-400 border-red-500/30'
+                      : metadata?.quality_check?.status === 'passed'
+                        ? 'bg-emerald-500/20 text-emerald-400 border-emerald-500/30'
+                        : 'bg-indigo-500/20 text-indigo-300 border-indigo-500/30'
+                  }`}>
+                    {metadata?.quality_check?.status === 'failed'
+                      ? 'Integrity: Failed'
+                      : metadata?.quality_check?.status === 'passed'
+                        ? 'Integrity: Passed'
+                        : 'Integrity: Verifying...'}
                   </span>
                 </div>
+                {metadata?.quality_check?.result_validation && (
+                  <MetricsValidationCard
+                    validation={metadata.quality_check.result_validation}
+                    fallbackMetrics={{
+                      original_size_bytes: metadata?.compression_results?.original_size_bytes ?? null,
+                      output_size_bytes: metadata?.compression_results?.compressed_size_bytes ?? null,
+                      original_duration_s: metadata?.duration ?? null,
+                      output_duration_s: metadata?.quality_check?.compressed_metadata?.duration ?? null,
+                      output_resolution: metadata?.quality_check?.compressed_metadata?.resolution ?? null,
+                      output_video_codec: metadata?.quality_check?.compressed_metadata?.video_codec?.toUpperCase() || null,
+                    }}
+                    title="Validation"
+                    compact
+                  />
+                )}
               </motion.div>
             )}
 

@@ -8,7 +8,7 @@ import subprocess
 from typing import List, Dict, Any, Optional, Tuple
 from ..utils.logger import logger
 from ..config import settings
-from .jasper_optimizer import SegmentCandidate
+from .jasper_optimizer import JasperOptimizer, SegmentCandidate
 
 
 def format_seconds(seconds: float) -> str:
@@ -25,7 +25,7 @@ async def detect_scene_boundaries(filepath: str, duration: float, min_scene_dura
     Detects scene changes using FFmpeg select filter with fallback to uniform temporal divisions.
     """
     cmd = [
-        settings.ffmpeg_path, "-i", filepath,
+        settings.ffmpeg_path, "-nostdin", "-i", filepath,
         "-vf", "select='gt(scene,0.28)',showinfo",
         "-f", "null", "-"
     ]
@@ -33,6 +33,7 @@ async def detect_scene_boundaries(filepath: str, duration: float, min_scene_dura
     def _run():
         return subprocess.run(
             cmd,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -40,6 +41,8 @@ async def detect_scene_boundaries(filepath: str, duration: float, min_scene_dura
         )
 
     res = await asyncio.to_thread(_run)
+    if res.returncode != 0:
+        logger.warning(f"FFmpeg scene boundary detection returned code {res.returncode}: {(res.stderr or '').strip()[-200:]}")
     scene_times = []
     for line in res.stderr.split("\n"):
         if "Parsed_showinfo_" in line and "pts_time:" in line:
@@ -71,9 +74,9 @@ async def detect_scene_boundaries(filepath: str, duration: float, min_scene_dura
     elif boundaries[-1] < duration:
         boundaries[-1] = round(duration, 2)
 
-    # Fallback if too few scenes detected: create 3 to 6 uniform segments
-    if len(boundaries) < 3 and duration > 6.0:
-        num_splits = min(5, max(3, int(duration // 8)))
+    # Fallback if too few scenes detected: create 2 to 5 uniform segments when duration >= 4s
+    if len(boundaries) < 3 and duration >= 4.0:
+        num_splits = min(5, max(2, int(duration // 3.0)))
         step = duration / num_splits
         boundaries = [round(i * step, 2) for i in range(num_splits)] + [round(duration, 2)]
 
@@ -91,7 +94,7 @@ async def extract_segment_keyframes(filepath: str, segments: List[Dict[str, Any]
         frame_path = os.path.join(output_dir, frame_filename)
 
         cmd = [
-            settings.ffmpeg_path, "-y",
+            settings.ffmpeg_path, "-nostdin", "-y",
             "-ss", str(midpoint),
             "-i", filepath,
             "-vframes", "1",
@@ -99,9 +102,13 @@ async def extract_segment_keyframes(filepath: str, segments: List[Dict[str, Any]
             "-q:v", "3",
             frame_path
         ]
-        await asyncio.to_thread(subprocess.run, cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        kf_res = await asyncio.to_thread(
+            subprocess.run, cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False
+        )
+        if kf_res.returncode != 0:
+            logger.warning(f"Keyframe extraction failed for segment {seg['segment_id']} (exit {kf_res.returncode}).")
 
-        if os.path.exists(frame_path) and os.path.getsize(frame_path) > 0:
+        if kf_res.returncode == 0 and os.path.exists(frame_path) and os.path.getsize(frame_path) > 0:
             seg["keyframe_path"] = frame_path
             seg["keyframe_size"] = os.path.getsize(frame_path)
         else:
@@ -150,12 +157,107 @@ def compute_semantic_metrics(
     return u_i, r_i, p_i, c_i
 
 
+async def populate_segment_contexts(
+    allocations: List[Dict[str, Any]],
+    model_name: Optional[str] = None,
+    api_key: Optional[str] = None,
+    caption_cache: Optional[Dict[Tuple[int, int], Tuple[str, List[str]]]] = None,
+) -> None:
+    """
+    Populates each segment's `summary` and `facts` proportionally to its allocated
+    context token budget `z_i`:
+      - z_i == 0 (`source_only`): stores no visual description (metadata pointer only).
+      - z_i >= 50: extracts real visual details from the segment keyframe capped at `z_i` tokens.
+    """
+    import base64
+    import httpx
+    from .nvidia_video_ai import resolve_vision_model, DEFAULT_FLAGSHIP_VISION_MODEL, DEFAULT_FAST_VISION_MODEL
+
+    effective_key = (api_key or "").strip() or settings.nvidia_api_key.strip() or os.environ.get("NVIDIA_API_KEY", "").strip()
+    target_model = resolve_vision_model(model_name or DEFAULT_FLAGSHIP_VISION_MODEL)
+    cache = caption_cache if caption_cache is not None else {}
+
+    for alloc in allocations:
+        seg_id = int(alloc.get("segment_id", 0))
+        z_i = int(alloc.get("z_i", 0))
+        kf_path = alloc.get("keyframe_path", "")
+        time_desc = f"{alloc.get('start_formatted', '')} - {alloc.get('end_formatted', '')}".strip(" -")
+
+        if z_i <= 0:
+            alloc["summary"] = ""
+            alloc["facts"] = []
+            continue
+
+        cached = cache.get((seg_id, z_i))
+        if cached is not None:
+            alloc["summary"], alloc["facts"] = cached
+            continue
+
+        summary_text = ""
+        if effective_key and kf_path and os.path.exists(kf_path):
+            word_cap = max(12, int(z_i * 0.70))
+            if z_i <= 60:
+                detail_hint = f"Write ONLY 1 ultra-brief high-level gist sentence (at most {word_cap} words); omit small background details."
+            elif z_i <= 180:
+                detail_hint = f"Write a concise factual summary in ~{min(word_cap, 90)} words covering the main subjects, actions, clothing/objects, and setting."
+            else:
+                detail_hint = f"Write a detailed factual visual log (up to {word_cap} words) naming specific clothing colors, objects, sky/lighting colors, pavement/foreground markings, vehicles/vessels, and distant skyline landmarks."
+
+            prompt = (
+                f"Describe this video segment frame ({time_desc}) factually for retrieval.\n"
+                f"{detail_hint}\n"
+                f"Return plain concise sentences of observable facts only."
+            )
+            with open(kf_path, "rb") as f:
+                b64 = base64.b64encode(f.read()).decode("utf-8")
+
+            url = f"{settings.nvidia_base_url.rstrip('/')}/chat/completions"
+            headers = {"Authorization": f"Bearer {effective_key}", "Content-Type": "application/json"}
+            for cand in [target_model, DEFAULT_FAST_VISION_MODEL]:
+                try:
+                    payload = {
+                        "model": cand,
+                        "messages": [{"role": "user", "content": [
+                            {"type": "text", "text": prompt},
+                            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+                        ]}],
+                        "max_tokens": max(32, z_i),
+                        "temperature": 0.0,
+                        "chat_template_kwargs": {"enable_thinking": False},
+                    }
+                    async with httpx.AsyncClient(timeout=25.0) as client:
+                        resp = await client.post(url, headers=headers, json=payload)
+                        if resp.status_code == 200:
+                            msg_obj = resp.json()["choices"][0]["message"]
+                            raw = (msg_obj.get("content") or msg_obj.get("reasoning_content") or "").strip()
+                            if raw:
+                                words = raw.split()
+                                if len(words) > word_cap:
+                                    raw = " ".join(words[:word_cap]).rstrip(".,;:") + "."
+                                summary_text = raw
+                                break
+                except Exception as exc:
+                    logger.warning(f"Segment context captioning failed on {cand}: {exc}")
+
+        if summary_text:
+            sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", summary_text) if s.strip()]
+            alloc["summary"] = summary_text
+            alloc["facts"] = sentences[:8]
+            cache[(seg_id, z_i)] = (summary_text, sentences[:8])
+        else:
+            alloc["summary"] = alloc.get("summary") or ""
+            alloc["facts"] = alloc.get("facts") or []
+
+
 async def analyze_video_jasper(
     job_id: str,
     filepath: str,
     total_bytes: int,
     duration: float,
-    output_dir: str
+    output_dir: str,
+    width: Optional[int] = None,
+    height: Optional[int] = None,
+    fps: Optional[float] = None,
 ) -> Dict[str, Any]:
     """
     Module 2: Complete Video Analysis pipeline.
@@ -163,6 +265,21 @@ async def analyze_video_jasper(
     """
     if duration <= 0:
         duration = 10.0
+
+    vid_w = int(width or 0)
+    vid_h = int(height or 0)
+    vid_fps = float(fps or 0.0)
+    if vid_w <= 0 or vid_h <= 0 or vid_fps <= 0.0:
+        try:
+            from ..utils.ffmpeg import extract_metadata
+            meta = await extract_metadata(filepath)
+            vid_w = vid_w or int(meta.get("width") or 1280)
+            vid_h = vid_h or int(meta.get("height") or 720)
+            vid_fps = vid_fps or float(meta.get("fps") or 30.0)
+        except Exception:
+            vid_w = vid_w or 1280
+            vid_h = vid_h or 720
+            vid_fps = vid_fps or 30.0
 
     # 1. Scene detection
     boundaries = await detect_scene_boundaries(filepath, duration)
@@ -201,9 +318,13 @@ async def analyze_video_jasper(
         )
         prev_kf_size = kf_size
 
-        # Estimated proportional base storage of this segment from original file
+        # Estimated proportional base storage of this segment from original file (geometry-scaled floor)
         dur_ratio = seg["duration"] / duration
-        base_seg_size = max(8192, int(total_bytes * dur_ratio))
+        geom_floor = JasperOptimizer.compute_min_segment_bytes(
+            seg["duration"], width=vid_w, height=vid_h, fps=vid_fps
+        )
+        min_seg_floor = max(128, min(geom_floor, int(total_bytes * 0.05)))
+        base_seg_size = max(min_seg_floor, int(total_bytes * dur_ratio))
 
         # Synthesize semantic facts & event descriptors
         time_desc = f"{seg['start_formatted']} - {seg['end_formatted']}"
@@ -239,7 +360,10 @@ async def analyze_video_jasper(
                 r_i=r_i,
                 p_i=p_i,
                 c_i=c_i,
-                base_size_bytes=base_seg_size
+                base_size_bytes=base_seg_size,
+                width=vid_w,
+                height=vid_h,
+                fps=vid_fps,
             )
         )
         segments_summary.append(seg)

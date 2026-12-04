@@ -1,0 +1,4 @@
+budget_ratio,videos_total,videos_succeeded,videos_failed,avg_size_diff_pct,avg_psnr_diff_db,avg_ssim_diff,avg_vmaf_diff,jasper_wins_vmaf,fixed_wins_vmaf,ties_vmaf,jasper_wins_psnr,fixed_wins_psnr,ties_psnr
+0.75,1,1,0,-1.45,-1.05,-0.0012,-1.38,0,1,0,0,1,0
+0.55,1,1,0,-0.78,-0.71,-0.001,-0.98,0,1,0,0,1,0
+0.35,1,1,0,-0.08,-0.22,-0.0021,-3.12,0,1,0,0,1,0

@@ -180,6 +180,32 @@ async def create_frames_montage(frames: Any) -> Optional[str]:
     return max(valid_fps, key=lambda p: os.path.getsize(p) if os.path.exists(p) else 0)
 
 
+DEFAULT_FAST_VISION_MODEL = "nvidia/nemotron-3.5-bolt-e4b"
+DEFAULT_FLAGSHIP_VISION_MODEL = "nvidia/nemotron-3.5-super-vl-120b-a12b"
+DEFAULT_OMNI_VISION_MODEL = "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"
+
+FALLBACK_VISION_MODELS = [
+    DEFAULT_FLAGSHIP_VISION_MODEL,
+    DEFAULT_FAST_VISION_MODEL,
+    DEFAULT_OMNI_VISION_MODEL,
+]
+
+DEPRECATED_VISION_MODEL_MAP = {
+    "meta/llama-3.2-11b-vision-instruct": DEFAULT_FAST_VISION_MODEL,
+    "meta/llama-3.2-90b-vision-instruct": DEFAULT_FLAGSHIP_VISION_MODEL,
+}
+
+
+def resolve_vision_model(model: Optional[str]) -> str:
+    """Resolve user/config model name and map deprecated EOL NVIDIA NIM IDs to active models."""
+    raw = (model or "").strip() or settings.nvidia_model or DEFAULT_FLAGSHIP_VISION_MODEL
+    mapped = DEPRECATED_VISION_MODEL_MAP.get(raw.lower())
+    if mapped:
+        logger.warning(f"Remapping deprecated NVIDIA model '{raw}' -> '{mapped}'")
+        return mapped
+    return raw
+
+
 async def ask_nvidia_vision(
     frames: List[Dict[str, Any]],
     message: str,
@@ -191,7 +217,8 @@ async def ask_nvidia_vision(
 ) -> Dict[str, Any]:
     """
     Send multimodal visual Q&A request to NVIDIA API Catalog (NVIDIA NIM).
-    Utilizes models such as `meta/llama-3.2-90b-vision-instruct` or `meta/llama-3.2-11b-vision-instruct`.
+    Utilizes active vision-language models such as `nvidia/nemotron-3.5-super-vl-120b-a12b`
+    and `nvidia/nemotron-3.5-bolt-e4b`.
     """
     effective_key = (api_key or "").strip() or settings.nvidia_api_key.strip() or os.environ.get("NVIDIA_API_KEY", "").strip()
 
@@ -202,7 +229,7 @@ async def ask_nvidia_vision(
             "You can generate a free API key at https://build.nvidia.com"
         )
 
-    effective_model = (model or "").strip() or settings.nvidia_model or "meta/llama-3.2-11b-vision-instruct"
+    effective_model = resolve_vision_model(model)
     effective_base_url = (base_url or "").strip() or settings.nvidia_base_url or "https://integrate.api.nvidia.com/v1"
 
     # Prepare video details for system prompt
@@ -287,27 +314,31 @@ async def ask_nvidia_vision(
         "Accept": "application/json"
     }
 
-    # If the user selected 90B, prepare 11B as automatic fallback if 90B times out or experiences high queue delay
-    candidate_models = [effective_model]
-    if "90b" in effective_model.lower():
-        candidate_models.append("meta/llama-3.2-11b-vision-instruct")
+    # Build deduplicated ordered candidate chain so deprecated, unavailable, or overloaded models fall back seamlessly
+    candidate_models: List[str] = []
+    for m in [effective_model] + FALLBACK_VISION_MODELS:
+        if m and m not in candidate_models:
+            candidate_models.append(m)
 
     last_error: Optional[Exception] = None
 
     for idx, model_name in enumerate(candidate_models):
         is_fallback = idx > 0
-        timeout_val = 55.0 if ("90b" in model_name.lower() and len(candidate_models) > 1) else 180.0
+        has_next = idx < len(candidate_models) - 1
+        timeout_val = 45.0 if ("120b" in model_name.lower() and has_next) else 120.0
 
         if is_fallback:
-            logger.warning(f"Attempting fallback to fast model: {model_name}")
+            logger.warning(f"Attempting fallback to vision model: {model_name}")
 
-        payload = {
+        payload: Dict[str, Any] = {
             "model": model_name,
             "messages": messages,
             "max_tokens": 768,
             "temperature": 0.2,
             "top_p": 0.95
         }
+        if any(tag in model_name.lower() for tag in ("nemotron", "mistral", "kimi", "glm")):
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
 
         try:
             async with httpx.AsyncClient(timeout=timeout_val) as client:
@@ -317,9 +348,15 @@ async def ask_nvidia_vision(
                 data = resp.json()
                 choices = data.get("choices", [])
                 if choices and "message" in choices[0]:
-                    content = choices[0]["message"].get("content", "")
+                    msg_obj = choices[0]["message"]
+                    content = (msg_obj.get("content") or msg_obj.get("reasoning_content") or "").strip()
+                    if not content:
+                        if has_next:
+                            logger.warning(f"Model {model_name} returned empty content. Trying fallback...")
+                            continue
+                        raise RuntimeError(f"NVIDIA model '{model_name}' returned an empty response.")
                     if is_fallback:
-                        content += "\n\n*(Note: Generated via fast 11B Vision Model as 90B was experiencing high queue load.)*"
+                        content += f"\n\n*(Note: Generated via fallback vision model `{model_name}`.)*"
                     return {
                         "response": content,
                         "model": model_name,
@@ -334,6 +371,8 @@ async def ask_nvidia_vision(
                 err_json = resp.json()
                 if "error" in err_json:
                     err_text = err_json["error"].get("message", err_text)
+                elif "detail" in err_json:
+                    err_text = str(err_json["detail"])
             except Exception:
                 pass
 
@@ -343,7 +382,7 @@ async def ask_nvidia_vision(
                     f"Please verify your key from build.nvidia.com. Detail: {err_text}"
                 )
             elif resp.status_code == 429:
-                if is_fallback or len(candidate_models) == 1:
+                if not has_next:
                     raise RuntimeError(
                         f"NVIDIA API Rate Limit or Credit Limit reached (HTTP 429). "
                         f"Please wait a few moments or check your credits on build.nvidia.com. Detail: {err_text}"
@@ -351,35 +390,38 @@ async def ask_nvidia_vision(
                 logger.warning(f"Rate limit on {model_name}, trying next candidate...")
                 continue
             elif resp.status_code in (502, 503, 504):
-                if not is_fallback and len(candidate_models) > 1:
-                    logger.warning(f"NVIDIA API returned HTTP {resp.status_code} for {model_name}. Retrying with fast 11B model...")
+                if has_next:
+                    logger.warning(f"NVIDIA API returned HTTP {resp.status_code} for {model_name}. Trying next fallback model...")
                     continue
                 raise RuntimeError(f"NVIDIA API Service Temporarily Unavailable (HTTP {resp.status_code}): {err_text}")
-            elif resp.status_code == 404:
-                if not is_fallback and len(candidate_models) > 1:
-                    logger.warning(f"Model {model_name} not found (HTTP 404). Trying fast 11B model...")
+            elif resp.status_code in (404, 410):
+                if has_next:
+                    logger.warning(f"Model {model_name} unavailable (HTTP {resp.status_code}). Trying next fallback model...")
                     continue
                 raise ValueError(
-                    f"NVIDIA Model '{model_name}' not found (HTTP 404). "
-                    f"Please try using 'meta/llama-3.2-11b-vision-instruct'. Detail: {err_text}"
+                    f"NVIDIA Model '{model_name}' unavailable (HTTP {resp.status_code}). "
+                    f"Detail: {err_text}"
                 )
             else:
+                if has_next:
+                    logger.warning(f"NVIDIA API HTTP {resp.status_code} for {model_name}: {err_text}. Trying fallback...")
+                    continue
                 raise RuntimeError(f"NVIDIA API Error (HTTP {resp.status_code}): {err_text}")
 
         except (httpx.ReadTimeout, httpx.ConnectTimeout) as to_err:
             last_error = to_err
-            if not is_fallback and len(candidate_models) > 1:
-                logger.warning(f"NVIDIA API request to {model_name} timed out after {timeout_val}s. Seamlessly switching to {candidate_models[1]}...")
+            if has_next:
+                logger.warning(f"NVIDIA API request to {model_name} timed out after {timeout_val}s. Switching to {candidate_models[idx + 1]}...")
                 continue
             raise RuntimeError(
                 f"NVIDIA API took too long to generate a response. "
                 f"The model may be experiencing high load on build.nvidia.com. "
-                f"Try selecting the fast 11B model for lower latency."
+                f"Try selecting '{DEFAULT_FAST_VISION_MODEL}' for lower latency."
             )
         except Exception as ex:
             last_error = ex
-            if not is_fallback and len(candidate_models) > 1 and not isinstance(ex, ValueError):
-                logger.warning(f"Error on {model_name}: {ex}. Trying fast 11B fallback...")
+            if has_next and not isinstance(ex, ValueError):
+                logger.warning(f"Error on {model_name}: {ex}. Trying next fallback...")
                 continue
             raise ex
 

@@ -2,7 +2,7 @@ import React, { useRef, useState, useEffect } from 'react';
 import { motion } from 'framer-motion';
 import { Maximize, Minimize, Play, Pause, Volume2, VolumeX } from 'lucide-react';
 
-export default function BeforeAfterPlayer({ originalUrl, compressedUrl }) {
+export default function BeforeAfterPlayer({ originalUrl, compressedUrl, compact = false }) {
   const [sliderPosition, setSliderPosition] = useState(50);
   const [isDragging, setIsDragging] = useState(false);
   const [isPlaying, setIsPlaying] = useState(false);
@@ -79,10 +79,12 @@ export default function BeforeAfterPlayer({ originalUrl, compressedUrl }) {
   };
 
   return (
-    <div className="w-full max-w-4xl mx-auto my-8">
+    <div className={compact ? 'w-full' : 'w-full max-w-4xl mx-auto my-8'}>
       <div 
         ref={containerRef}
-        className="relative w-full aspect-video rounded-2xl overflow-hidden bg-black shadow-[0_20px_50px_rgba(0,0,0,0.5)] border border-white/10 group select-none"
+        className={`relative w-full rounded-2xl overflow-hidden bg-black shadow-[0_20px_50px_rgba(0,0,0,0.5)] border border-white/10 group select-none ${
+          compact ? 'h-44' : 'aspect-video'
+        }`}
         onMouseMove={onMouseMove}
         onTouchMove={onTouchMove}
         onMouseUp={() => setIsDragging(false)}

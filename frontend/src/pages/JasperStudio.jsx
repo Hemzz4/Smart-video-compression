@@ -6,6 +6,8 @@ import {
   Database, Info, HelpCircle, Layers, Activity
 } from 'lucide-react';
 import { processJasperVideo, askJasperQA } from '../services/api';
+import MetricsValidationCard from '../components/MetricsValidationCard';
+import { formatMB } from '../utils/format';
 
 export default function JasperStudio() {
   // Input & configuration state
@@ -157,7 +159,7 @@ export default function JasperStudio() {
             {file ? (
               <div className="space-y-1">
                 <p className="text-sm font-semibold text-white truncate max-w-xs mx-auto">{file.name}</p>
-                <p className="text-xs text-zinc-400">{(file.size / (1024 * 1024)).toFixed(2)} MB • Ready for JASPER</p>
+                <p className="text-xs text-zinc-400">{formatMB(file.size)} • Ready for JASPER</p>
               </div>
             ) : (
               <div className="space-y-1">
@@ -362,6 +364,12 @@ export default function JasperStudio() {
                 {result.compression.larger_explanation}
               </p>
             )}
+
+            {/* Metrics Validation Report */}
+            <MetricsValidationCard
+              validation={result.compression?.validation}
+              title="JASPER Metrics Validation"
+            />
           </div>
 
           {/* Module 2 & 3: Segment Allocation & Mathematical Optimization Table */}

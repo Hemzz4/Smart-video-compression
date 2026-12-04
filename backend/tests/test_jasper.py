@@ -1,5 +1,9 @@
 import os
-import pytest
+import unittest
+try:
+    import pytest
+except ImportError:
+    pytest = None
 from app.services.jasper_optimizer import JasperOptimizer, SegmentCandidate
 from app.services.jasper_context_store import (
     JasperContextStore, generate_embedding, cosine_similarity
@@ -167,3 +171,20 @@ def test_prior_art_matrix():
     assert len(data["prior_art_comparison_table"]) >= 5
     # Confirm it does not claim unconditional patentability
     assert "Candidate for Empirical Validation" in data["novelty_assessment"]["status"]
+
+
+class JasperUnittestWrapper(unittest.TestCase):
+    def test_jasper_optimizer_allocation_u(self):
+        test_jasper_optimizer_allocation()
+
+    def test_quality_floor_and_infeasibility_warning_u(self):
+        test_quality_floor_and_infeasibility_warning()
+
+    def test_vector_embedding_and_similarity_u(self):
+        test_vector_embedding_and_similarity()
+
+    def test_context_store_and_provenance_tiers_u(self):
+        test_context_store_and_provenance_tiers()
+
+    def test_prior_art_matrix_u(self):
+        test_prior_art_matrix()
