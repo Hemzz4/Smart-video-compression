@@ -3,6 +3,9 @@
 An intelligent, context-aware video compression and analysis suite powered by **FastAPI**, **React (Vite)**, and **FFmpeg**. The system uses deep semantic analysis and keyframe extraction to compress videos while preserving high-perceptual quality and critical information.
 
 ---
+## Authors
+Mallu Harika, Hemamalini, Leepa Sree — VIT Vellore
+Associated paper: JASPER-AW (budget-constrained scene-aware video compression)
 
 ## ✨ Features
 
