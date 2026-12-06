@@ -3,9 +3,14 @@
 An intelligent, context-aware video compression and analysis suite powered by **FastAPI**, **React (Vite)**, and **FFmpeg**. The system uses deep semantic analysis and keyframe extraction to compress videos while preserving high-perceptual quality and critical information.
 
 ---
+
 ## Authors
+
 Mallu Harika, Hemamalini, Leepa Sree — VIT Vellore
-Associated paper: JASPER-AW (budget-constrained scene-aware video compression)
+
+Associated paper: JASPER-AW (budget-constrained scene-aware video compression with joint CRF and context-token allocation)
+
+---
 
 ## ✨ Features
 
@@ -56,6 +61,8 @@ The repository includes research benchmark scripts under `experiments/`:
 
 - **JASPER Comparative Evaluation (`experiments/run_jasper_comparison.py`)**:
   Performs multi-video benchmarking comparing single-pass fixed CRF (`23, 26, 28, 30`), size-matched fractional fixed CRF, segmented fixed CRF (same segment boundaries, uniform CRF), JASPER-AW (`0.35, 0.55, 0.75` budget ratios), and ablation runs (`uniform_crf`, `no_tokens`, `no_floor`).
+
+> **Note on data:** `experiments/test_videos/` holds the short clips used for the compression experiments. The two lecture videos used for the question-answering demonstrations in the paper (a PageRank lecture and a Gini-index lecture) are third-party material and are not included in this repository.
 
 ### Reproducing the Evaluation
 
@@ -179,4 +186,4 @@ npm run dev
 
 ## 📜 License
 
-This project is licensed under the MIT License.
+This project is licensed under the MIT License. See the `LICENSE` file for details.
